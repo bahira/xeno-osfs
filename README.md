@@ -7,7 +7,7 @@ A transparent compressed filesystem layer: an `LD_PRELOAD` shim on Linux, a
 `model.bin` as usual; on disk there is only `model.bin.xn27`, and the OS-facing
 layer decodes it as the app reads.
 
-[![Code](https://img.shields.io/badge/source-xeno--2765%20monorepo%20(private)-blue)]()
+[![Code](https://img.shields.io/badge/source-this%20repository-blue)]()
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-lightgrey)]()
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
@@ -60,10 +60,15 @@ xenofs.exe python.exe -c "print(open('model.bin','rb').read()[:8])"
 
 ## Status
 
-The code lives in `osfs/` of the XENO monorepo (private for now) and builds
-against `core/`. This repository is the public home of XENO-OS while it is being
-extracted into a standalone package; the monorepo remains the source of truth
-until the split lands.
+The sources are published here: `osfs/` (Linux shim, Windows hook + launcher,
+lazy page store, x86-64 asm decoder), and `core/xeno_core.h`, the header-only
+XENO core they build against. The XENO monorepo remains the source of truth for
+the full test suite.
+
+Verified from this tree with MinGW (i7-7660U, 2C/4T): the Windows shim
+(`xenofs_win.c -lpsapi`), the launcher and the lazy page-store test all build.
+The Linux shim (`libxenofs.c`) is glibc-only and is built and tested under WSL
+Ubuntu in the monorepo.
 
 ## License
 
