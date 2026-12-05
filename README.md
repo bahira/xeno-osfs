@@ -7,7 +7,7 @@ A transparent compressed filesystem layer: an `LD_PRELOAD` shim on Linux, a
 `model.bin` as usual; on disk there is only `model.bin.xn27`, and the OS-facing
 layer decodes it as the app reads.
 
-[![Code](https://img.shields.io/badge/source-xeno--2765-blue)](https://github.com/bahira/xeno-2765/tree/main/osfs)
+[![Code](https://img.shields.io/badge/source-xeno--2765%20monorepo%20(private)-blue)]()
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-lightgrey)]()
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
@@ -60,10 +60,10 @@ xenofs.exe python.exe -c "print(open('model.bin','rb').read()[:8])"
 
 ## Status
 
-The code lives in [`xeno-2765/osfs`](https://github.com/bahira/xeno-2765/tree/main/osfs)
-and builds against `core/`. This repository is the public home of XENO-OS while
-it is being extracted into a standalone package; the monorepo remains the source
-of truth until the split lands.
+The code lives in `osfs/` of the XENO monorepo (private for now) and builds
+against `core/`. This repository is the public home of XENO-OS while it is being
+extracted into a standalone package; the monorepo remains the source of truth
+until the split lands.
 
 ## License
 
