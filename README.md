@@ -1,0 +1,70 @@
+# XENO-OS
+
+**Your files, compressed, and every app still reads them unchanged.**
+
+A transparent compressed filesystem layer: an `LD_PRELOAD` shim on Linux, a
+`CreateFileW` IAT hook plus launcher on Windows. The application opens
+`model.bin` as usual; on disk there is only `model.bin.xn27`, and the OS-facing
+layer decodes it as the app reads.
+
+[![Code](https://img.shields.io/badge/source-xeno--2765-blue)](https://github.com/bahira/xeno-2765/tree/main/osfs)
+[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-lightgrey)]()
+[![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
+## What is in the box
+
+- **`libxenofs.c`** (Linux): intercepts `statx`, `openat(dirfd)`, `read`, `mmap`
+  and `stdio`, so a deleted original still opens. Containers: **XNF2** (BF16 v7,
+  auto-aligned) and **XN2G** (any file, chunked XN27 entropy routing).
+- **`win/xenofs_win.c` + `xenofs_launcher.c`** (Windows): an IAT hook on
+  `CreateFileW` plus an injected launcher, same idea without `LD_PRELOAD`.
+- **`win/xeno_lazy.c`**: the lazy page store. The container is mapped, and only
+  the 32 KiB page an app actually touches is decoded, into a mapped temp file.
+  Private commit stays flat, so a model can be larger than RAM.
+- **`asm/`**: the v7 block decoder in pure x86-64 assembly, bit-exact against the
+  C path.
+
+## Measured, not promised
+
+- 14/14 bit-exact VFS test suite (`tests/osfs_test.sh`), SHA256 round-trips.
+- Linux lazy VFS: a **4.4 GiB model decoded bit-exact on a 3.5 GiB machine**,
+  bounded residency, no root (`PROT_NONE` + `SIGSEGV`).
+- Windows lazy page store: only the pages requested by the reader are decoded.
+- The llm.asm loader integration reads XNF2 at **1.33x** the raw disk/page-cache
+  size. That is the honest cost of decoding on demand, not a free lunch.
+
+## Honest limits
+
+- The full lazy VFS path (`userfaultfd` / `mremap` / `procfs`) is Linux-only.
+  Windows has the IAT hook and the lazy page store, not the whole VFS.
+- The Windows ProjFS backend is **not implemented**: it needs administrator
+  rights and `projectedfslib.h`.
+- Overhead depends on access pattern; sequential reads pay decode once, random
+  small reads pay per page. The project measures ratios and exactness, not a
+  general-purpose filesystem benchmark.
+- It is a compatibility shim, not a kernel filesystem: a statically linked app
+  or a direct syscall bypasses it.
+
+## Build (from the monorepo, where the shared core headers live)
+
+```bash
+# Linux
+gcc -O3 -march=native -mavx2 -fopenmp -shared -fPIC osfs/libxenofs.c -o libxenofs.so -ldl
+LD_PRELOAD=./libxenofs.so sha256sum giant_model.bf16   # original deleted, still works
+
+# Windows (MinGW)
+gcc -O2 -mavx2 -mbmi2 -mfma -shared -Icore -o xenofs.dll osfs/win/xenofs_win.c -lpsapi
+gcc -O2 -o xenofs.exe osfs/win/xenofs_launcher.c
+xenofs.exe python.exe -c "print(open('model.bin','rb').read()[:8])"
+```
+
+## Status
+
+The code lives in [`xeno-2765/osfs`](https://github.com/bahira/xeno-2765/tree/main/osfs)
+and builds against `core/`. This repository is the public home of XENO-OS while
+it is being extracted into a standalone package; the monorepo remains the source
+of truth until the split lands.
+
+## License
+
+MIT.
