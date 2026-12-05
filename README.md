@@ -70,6 +70,15 @@ Verified from this tree with MinGW (i7-7660U, 2C/4T): the Windows shim
 The Linux shim (`libxenofs.c`) is glibc-only and is built and tested under WSL
 Ubuntu in the monorepo.
 
+Re-ran the full VFS suite against this tree (WSL Ubuntu 24.04, glibc, gcc 13.3),
+using the monorepo's `tests/osfs_test.sh` unchanged: **17 ✅ / 0 ❌, exit 0**.
+It builds `libxenofs.so` and `xenofs_pack` here, then checks SHA-256 after the
+original is deleted, mmap/statx/openat(dirfd)/cat/concurrent readers, XNF2 and
+XN2G and XN27 containers, the odd-size regression and the write passthrough.
+Two benign messages appear in the log: an inline Python snippet raising
+`NameError: sys` and a missing `xeno` CLI for the XN27 test; the corresponding
+checks still pass.
+
 ## License
 
 MIT.

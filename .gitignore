@@ -1,0 +1,5 @@
+osfs/libxenofs.so
+osfs/xenofs_pack
+*.dll
+*.exe
+
