@@ -26,7 +26,8 @@ layer decodes it as the app reads.
 
 ## Measured, not promised
 
-- 14/14 bit-exact VFS test suite (`tests/osfs_test.sh`), SHA256 round-trips.
+- 17/17 bit-exact VFS test suite (`tests/osfs_test.sh`), SHA256 round-trips,
+  and 24/24 on the lazy suite (`tests/osfs_lazy_test.sh`) here (WSL, gcc 13.3).
 - Linux lazy VFS: a **4.4 GiB model decoded bit-exact on a 3.5 GiB machine**,
   bounded residency, no root (`PROT_NONE` + `SIGSEGV`).
 - Windows lazy page store: only the pages requested by the reader are decoded.
@@ -75,6 +76,10 @@ using the monorepo's `tests/osfs_test.sh` unchanged: **17 ✅ / 0 ❌, exit 0**.
 It builds `libxenofs.so` and `xenofs_pack` here, then checks SHA-256 after the
 original is deleted, mmap/statx/openat(dirfd)/cat/concurrent readers, XNF2 and
 XN2G and XN27 containers, the odd-size regression and the write passthrough.
+The lazy suite (`tests/osfs_lazy_test.sh`) also passes here: **24 ✅ / 0 ❌,
+exit 0** over 128 MiB virtual XN2G + 64 MiB XNF2 (bounded 8 MiB residency,
+fopen/read/dd/splice/copy_file_range/sendfile/mmap paths, corrupted-chunk EIO
+and the expected SIGBUS, ENOENT preserved).
 Two benign messages appear in the log: an inline Python snippet raising
 `NameError: sys` and a missing `xeno` CLI for the XN27 test; the corresponding
 checks still pass.
