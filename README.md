@@ -10,7 +10,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Ko-fi](https://img.shields.io/badge/Support-Ko--fi-ff5e5b?logo=ko-fi&logoColor=white)](https://ko-fi.com/bahira)
 
-**[XENO Core (`bahira/xeno`)](https://github.com/bahira/xeno)** · **[Interactive Hub](https://bahira.github.io/xeno/)** · **[XL Compiler (`bahira/xeno-lang`)](https://github.com/bahira/xeno-lang)** · **[XL-in-XENO-OS Bridge](osfs/xl_bridge/README.md)** · **[Honest Limits](#honest-limits)**
+**[XENO Core (`bahira/xeno`)](https://github.com/bahira/xeno)** · **[Interactive Hub](https://bahira.github.io/xeno/)** · **[XL Compiler (`bahira/xeno-lang`)](https://github.com/bahira/xeno-lang)** · **[XVM VM (`osfs/vm/`)](osfs/vm/README.md)** · **[CI Outputs (`docs/CI.md`)](docs/CI.md)** · **[Honest Limits](#honest-limits)**
 
 <br/>
 
@@ -69,7 +69,8 @@ bash tests/osfs_xl_test.sh   # compares raw vs eager vs lazy stdio vs PROT_NONE/
 | [`osfs/win/xenofs_win.c`](osfs/win/xenofs_win.c) + [`xenofs_launcher.c`](osfs/win/xenofs_launcher.c) | Windows DLL + launcher hooking `CreateFileW/A` (`FILE_READ_ATTRIBUTES` supported), `GetFileAttributesW/A/Ex`, `CreateFileMappingW/A` (`mmap.mmap`), `ReadFile`, and `CloseHandle` (CFG-enabled) |
 | [`osfs/xenofs_pack.c`](osfs/xenofs_pack.c) | Auto-aligning (`shift 0/1`) `XNF2` v7 BF16 + `XN2G` 2 MiB chunk packer |
 | [`osfs/asm/`](osfs/asm/) | Pure x86-64 `AVX2` v7 block decoders (`GAS` + `NASM`), bit-exact vs C (`~10.8 GB/s`) |
-| [`osfs/xl_bridge/`](osfs/xl_bridge/README.md) | `XL` (`xeno-lang`) BF16 kernel executed transparently over compressed `.xeno` files (`Linux` & `Windows`) |
+| [`osfs/xl_bridge/`](osfs/xl_bridge/README.md) | `XL` (`xeno-lang`) BF16 kernel executed zero-copy over compressed `.xeno` files (`Linux` & `Windows`) |
+| [`osfs/vm/`](osfs/vm/README.md) | **`XVM`** bytecode tensor VM & `xvm train` uniting `XENO-OS` lazy paging, `XL` SIMD kernels, bound tile-skip, and `SPEAR` fast-slots |
 
 ---
 
@@ -81,7 +82,10 @@ bash tests/osfs_xl_test.sh   # compares raw vs eager vs lazy stdio vs PROT_NONE/
 | **`tests/osfs_lazy_test.sh` (v3)** | **`25 / 25 ✅` (`0` fails)**: `128 MiB` `XN2G` + `64 MiB` `XNF2` capped at **`8 MiB`** peak memfd, `PROT_NONE`+`SIGSEGV` `shift=1`, `fopencookie`, `splice`/`sendfile`/`copy_file_range`, corrupted `XN2G` & OpenMP eager `XNF2` → **`EIO`** / **`SIGBUS`** (`0` crashes) | Ubuntu CI + WSL `XenoUbuntu` |
 | **`BIG=1` > RAM VFS** | **`4.4 GiB`** virtual `XNF2` scanned via `mmap` bit-exactly on **`3.5 GiB`** RAM host (`8 MiB` memfd cap); **`338 MB/s`** dense / **`1.7 GB/s`** sparse single-thread | WSL Sandbox |
 | **`tests/osfs_xl_test.sh` (`XL` in `XENO-OS`)** | `8 MiB` Gaussian BF16 (`16` tiles, `6.30 MB` `XNF2` = `75.13%`): `checksum=207.618113`, `out_hash=d60edc306db440b5` — **exact match** across raw, eager, lazy stdio, and lazy `mmap` | WSL `XenoUbuntu` + Windows `MinGW` |
-| **`osfs/win/test_xenofs.ps1` (Windows)** | **`PASS`**: `os.path.exists`, `os.stat().st_size` (`53` / `4,194,304`), `open().read()`, **`mmap.mmap`**, **`certutil -hashfile`**, and **`XL-in-XENO-OS`** bit-exact (`XN27` + `XNF2`) | Windows MinGW `gcc 15.2.0` |
+| **`osfs/win/test_xenofs.ps1` (Windows)** | **`PASS`**: `os.path.exists`, `os.stat().st_size`, `mmap.mmap`, `certutil -hashfile`, `XL-in-XENO-OS`, and `XVM` (`xl_exact` **`1.93×`**, **`spear_fast` `2.31×`** train over `.xeno`) bit-exact | [CI #49652496530](https://github.com/bahira/xeno-osfs/actions/runs/49652496530) (`windows-latest`) |
+| **`tests/osfs_vm_test.sh` (`XVM` Linux)** | **`36 MiB`** virtual BF16 inside **`2 MiB`** window (**`18×`**) bit-exact (`out_hash=bfa993c06a5d2036`); bound-skip **`96/192` tiles** (`0` drift); `ACT` SPEAR fast-slots **`9.35×–45.95×`**; `xvm train` `100.0%` Spiral **`1.24×–1.26×`** | [CI #49652496530](https://github.com/bahira/xeno-osfs/actions/runs/49652496530) (`ubuntu-latest`) |
+
+Full verbatim GitHub Actions outputs (Linux & Windows runners) are snapshotted in [`docs/CI.md`](docs/CI.md).
 
 ---
 
