@@ -30,6 +30,9 @@ jobs:
         shell: msys2 {0}
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
       - uses: msys2/setup-msys2@v2
         with:
           update: false

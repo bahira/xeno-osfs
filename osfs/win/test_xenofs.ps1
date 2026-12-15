@@ -3,8 +3,13 @@
 $ErrorActionPreference = 'Stop'
 $gcc = if ($env:MINGW) { $env:MINGW } else { 'gcc' }
 Set-Location $PSScriptRoot
-$py = (Get-Command python -ErrorAction SilentlyContinue).Source
-if (-not $py) { $py = 'C:\Python310\python.exe' }
+$py = if ($env:pythonLocation -and (Test-Path "$env:pythonLocation\python.exe")) {
+    "$env:pythonLocation\python.exe"
+} else {
+    $c = Get-Command python -ErrorAction SilentlyContinue
+    if ($c -and $c.Source -notlike '*WindowsApps*') { $c.Source } else { 'C:\Python310\python.exe' }
+}
+if (-not (Test-Path $py)) { throw "Python executable not found: $py" }
 
 # build DLL, launcher, and CLI packers if absent
 & $gcc -O2 -mavx2 -mbmi2 -mfma -shared -I..\..\core -o xenofs.dll xenofs_win.c -lpsapi
