@@ -1,0 +1,40 @@
+[
+  {
+    "name": "bf16_tile_gemv",
+    "ret": "f64",
+    "ret_base": "f64",
+    "args": [
+      {
+        "name": "out",
+        "type": "f32[256]",
+        "base": "f32",
+        "dims": [
+          256
+        ],
+        "len": 256,
+        "array": true
+      },
+      {
+        "name": "w_bf16",
+        "type": "u16[262144]",
+        "base": "u16",
+        "dims": [
+          262144
+        ],
+        "len": 262144,
+        "array": true
+      },
+      {
+        "name": "x",
+        "type": "f32[1024]",
+        "base": "f32",
+        "dims": [
+          1024
+        ],
+        "len": 1024,
+        "array": true
+      }
+    ],
+    "module": "xl_bf16_kernel"
+  }
+]

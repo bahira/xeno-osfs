@@ -1,5 +1,8 @@
 osfs/libxenofs.so
 osfs/xenofs_pack
+bin/
 *.dll
 *.exe
+_lazy.*
+*.log
 

@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 520" width="960" height="520" style="background:#0d1117;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif">
+  <defs>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#3ddbd9"/>
+      <stop offset="50%" stop-color="#3fb950"/>
+      <stop offset="100%" stop-color="#58a6ff"/>
+    </linearGradient>
+    <linearGradient id="barBlue" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#1f6feb"/>
+      <stop offset="100%" stop-color="#3ddbd9"/>
+    </linearGradient>
+    <linearGradient id="barGreen" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#238636"/>
+      <stop offset="100%" stop-color="#3fb950"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="960" height="520" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+  <rect x="0" y="0" width="960" height="4" rx="2" fill="url(#accent)"/>
+
+  <text x="36" y="42" fill="#f0f6fc" font-size="22" font-weight="700">bahira/xeno-osfs — XENO-OS Transparent Compressed VFS</text>
+  <text x="36" y="66" fill="#8b949e" font-size="13">Linux LD_PRELOAD + PROT_NONE/SIGSEGV · Windows IAT (stat / read / mmap / certutil) · XL Kernel Bridge</text>
+  <rect x="744" y="26" width="180" height="28" rx="6" fill="#161b22" stroke="#3fb950" stroke-width="1"/>
+  <text x="834" y="44" fill="#3fb950" font-size="12" font-weight="600" text-anchor="middle">LINUX + WINDOWS PASS</text>
+
+  <!-- KPI Row -->
+  <g transform="translate(36,92)">
+    <rect width="212" height="100" rx="10" fill="#161b22" stroke="#30363d"/>
+    <rect width="212" height="3" rx="1.5" fill="#3ddbd9"/>
+    <text x="16" y="28" fill="#8b949e" font-size="11" font-weight="600">&gt; RAM VIRTUAL MMAP</text>
+    <text x="16" y="62" fill="#3ddbd9" font-size="28" font-weight="700">4.4 GiB</text>
+    <text x="16" y="84" fill="#8b949e" font-size="11">3.5 GiB host · 8 MiB memfd cap</text>
+  </g>
+  <g transform="translate(262,92)">
+    <rect width="212" height="100" rx="10" fill="#161b22" stroke="#30363d"/>
+    <rect width="212" height="3" rx="1.5" fill="#3fb950"/>
+    <text x="16" y="28" fill="#8b949e" font-size="11" font-weight="600">VFS &amp; LAZY VERIFICATION</text>
+    <text x="16" y="62" fill="#3fb950" font-size="28" font-weight="700">17 + 25 ✅</text>
+    <text x="16" y="84" fill="#8b949e" font-size="11">0 fails · eager + lazy EIO guards</text>
+  </g>
+  <g transform="translate(488,92)">
+    <rect width="212" height="100" rx="10" fill="#161b22" stroke="#30363d"/>
+    <rect width="212" height="3" rx="1.5" fill="#58a6ff"/>
+    <text x="16" y="28" fill="#8b949e" font-size="11" font-weight="600">XL IN XENO-OS BRIDGE</text>
+    <text x="16" y="62" fill="#58a6ff" font-size="28" font-weight="700">0.000 Drift</text>
+    <text x="16" y="84" fill="#8b949e" font-size="11">8 MiB XNF2 (75.13%) · Linux + Win</text>
+  </g>
+  <g transform="translate(714,92)">
+    <rect width="210" height="100" rx="10" fill="#161b22" stroke="#30363d"/>
+    <rect width="210" height="3" rx="1.5" fill="#f5b642"/>
+    <text x="16" y="28" fill="#8b949e" font-size="11" font-weight="600">X86-64 AVX2 DECODE</text>
+    <text x="16" y="62" fill="#f5b642" font-size="28" font-weight="700">10.8 GB/s</text>
+    <text x="16" y="84" fill="#8b949e" font-size="11">338 MB/s–1.7 GB/s single-thr lazy</text>
+  </g>
+
+  <!-- Feature & Test Breakdown -->
+  <rect x="36" y="214" width="888" height="250" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="56" y="244" fill="#f0f6fc" font-size="15" font-weight="700">Verified Storage Ratios, I/O Paths &amp; Guards</text>
+
+  <text x="56" y="282" fill="#c9d1d9" font-size="12" font-weight="600">XNF2 BF16 (XL 8 MiB)</text>
+  <rect x="240" y="269" width="430" height="18" rx="4" fill="#0d1117"/>
+  <rect x="240" y="269" width="323" height="18" rx="4" fill="url(#barGreen)"/>
+  <text x="684" y="282" fill="#f0f6fc" font-size="12" font-weight="600">75.13% on disk · checksum=207.618113 exact</text>
+
+  <text x="56" y="322" fill="#c9d1d9" font-size="12" font-weight="600">Linux Lazy VFS (v3)</text>
+  <rect x="240" y="309" width="430" height="18" rx="4" fill="#0d1117"/>
+  <rect x="240" y="309" width="430" height="18" rx="4" fill="url(#barBlue)"/>
+  <text x="684" y="322" fill="#f0f6fc" font-size="12" font-weight="600">read / mmap / fopencookie / splice / EIO+SIGBUS</text>
+
+  <text x="56" y="362" fill="#c9d1d9" font-size="12" font-weight="600">Windows IAT Layer</text>
+  <rect x="240" y="349" width="430" height="18" rx="4" fill="#0d1117"/>
+  <rect x="240" y="349" width="380" height="18" rx="4" fill="url(#barGreen)"/>
+  <text x="684" y="362" fill="#f0f6fc" font-size="12" font-weight="600">CreateFile + GetFileAttributesEx + CreateFileMapping</text>
+
+  <text x="56" y="402" fill="#c9d1d9" font-size="12" font-weight="600">Eager OpenMP Guard</text>
+  <rect x="240" y="389" width="430" height="18" rx="4" fill="#0d1117"/>
+  <rect x="240" y="389" width="360" height="18" rx="4" fill="#58a6ff"/>
+  <text x="684" y="402" fill="#f0f6fc" font-size="12" font-weight="600">v7_blk_safe + sigsetjmp -> clean EIO (0 crashes)</text>
+
+  <text x="56" y="444" fill="#8b949e" font-size="11">Honest limits: libc/Win32 IAT compatibility shim (static syscall binaries bypass) · Linux lazy FIFO caps resident memfd without root; Windows uses lazy ReadFile + full CreateFileMapping materialization.</text>
+  <text x="36" y="496" fill="#6e7681" font-size="11">github.com/bahira/xeno-osfs · Canonical Core: github.com/bahira/xeno · MIT License</text>
+  <text x="924" y="496" fill="#6e7681" font-size="11" text-anchor="end">XNF2 / XN2G / XN27 / XLP1</text>
+</svg>

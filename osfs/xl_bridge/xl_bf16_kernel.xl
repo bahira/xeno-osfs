@@ -1,0 +1,25 @@
+// xl_bf16_kernel.xl - Genuine XL kernel operating directly on BF16 tensor tiles
+// served transparently from compressed .xeno containers via XENO-OS (LD_PRELOAD / IAT).
+
+const XL_ROWS: usize = 256
+const XL_COLS: usize = 1024
+const XL_TILE: usize = XL_ROWS * XL_COLS
+
+fn bf16_to_f32(w: u16) -> f32 {
+  return from_bits_f32(u32(w) << 16)
+}
+
+@export
+fn bf16_tile_gemv(out: f32[XL_ROWS], w_bf16: u16[XL_TILE], x: f32[XL_COLS]) -> f64 {
+  let check: f64 = 0.0
+  for r in 0..XL_ROWS {
+    let base: usize = r * XL_COLS
+    let acc: f32 = 0.0
+    for c in 0..XL_COLS {
+      acc += bf16_to_f32(w_bf16[base + c]) * x[c]
+    }
+    out[r] = acc
+    check += f64(acc) * f64(r + 1)
+  }
+  return check
+}

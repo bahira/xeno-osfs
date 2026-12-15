@@ -77,24 +77,30 @@ static inline void xrc_dec_upd(XenoRangeDec *rc, uint32_t cum, uint32_t freq) {
 
 // --- 2. Mode 1: SmallAlpha ---
 static inline size_t xeno_enc_m1(const uint8_t *in, size_t N, uint8_t *out) {
-    uint8_t pr[256]={0}; for(size_t i=0;i<N;i++) pr[in[i]]=1;
-    uint8_t al[16], mp[256]={0}; int K=0;
-    for(int s=0;s<256;s++) if(pr[s]){ if(K>=16) return 0; al[K]=(uint8_t)s; mp[s]=(uint8_t)K; K++; }
-    if(!K) return 0; out[0]=(uint8_t)K; memcpy(out+1,al,(size_t)K); if(K==1) return 1+(size_t)K;
+    if(!in || !out || N==0) return 0;
+    uint8_t pr[256]={0}; int K=0;
+    for(size_t i=0;i<N;i++){ uint8_t b=in[i]; if(!pr[b]){ pr[b]=1; if(++K>16) return 0; } }
+    uint8_t al[16], mp[256]={0}; int idx=0;
+    for(int s=0;s<256;s++) if(pr[s]){ al[idx]=(uint8_t)s; mp[s]=(uint8_t)idx; idx++; }
+    if(!idx) return 0; out[0]=(uint8_t)idx; memcpy(out+1,al,(size_t)idx); if(idx==1) return 1+(size_t)idx;
     uint16_t *cf=malloc(4096*16*2), *ct=malloc(4096*2);
-    for(int c=0;c<4096;c++){ for(int k=0;k<K;k++) cf[c*16+k]=1; ct[c]=(uint16_t)K; }
-    XenoRangeEnc rc; xrc_enc_init(&rc, out+1+K); uint32_t ctx=0;
+    if(!cf || !ct){ free(cf); free(ct); return 0; }
+    for(int c=0;c<4096;c++){ for(int k=0;k<idx;k++) cf[c*16+k]=1; ct[c]=(uint16_t)idx; }
+    XenoRangeEnc rc; xrc_enc_init(&rc, out+1+idx); uint32_t ctx=0;
     for(size_t i=0;i<N;i++){
         int s=mp[in[i]]; uint16_t *f=&cf[ctx*16]; uint32_t tot=ct[ctx], cum=0;
         for(int k=0;k<s;k++) cum+=f[k]; xrc_enc_sym(&rc,cum,f[s],tot);
-        f[s]+=8; ct[ctx]+=8; if(ct[ctx]>=16384){ uint16_t nt=0; for(int k=0;k<K;k++){f[k]=(f[k]>>1)|1;nt+=f[k];} ct[ctx]=nt; }
+        f[s]+=8; ct[ctx]+=8; if(ct[ctx]>=16384){ uint16_t nt=0; for(int k=0;k<idx;k++){f[k]=(f[k]>>1)|1;nt+=f[k];} ct[ctx]=nt; }
         ctx=((ctx<<4)|(uint32_t)s)&0xFFFu;
     }
-    size_t rsz=xrc_enc_finish(&rc); free(cf); free(ct); return 1+(size_t)K+rsz;
+    size_t rsz=xrc_enc_finish(&rc); free(cf); free(ct); return 1+(size_t)idx+rsz;
 }
 static inline void xeno_dec_m1(const uint8_t *in, size_t clen, size_t N, uint8_t *out) {
-    int K=in[0]; const uint8_t *al=in+1; if(K==1){ memset(out,al[0],N); return; }
+    if(!in || !out || N==0 || clen==0) return;
+    int K=in[0]; if(K<1 || K>16 || clen<1u+(size_t)K) return;
+    const uint8_t *al=in+1; if(K==1){ memset(out,al[0],N); return; }
     uint16_t *cf=malloc(4096*16*2), *ct=malloc(4096*2);
+    if(!cf || !ct){ free(cf); free(ct); return; }
     for(int c=0;c<4096;c++){ for(int k=0;k<K;k++) cf[c*16+k]=1; ct[c]=(uint16_t)K; }
     XenoRangeDec rc; xrc_dec_init(&rc, in+1+K, clen-(1+(size_t)K)); uint32_t ctx=0;
     for(size_t i=0;i<N;i++){
@@ -209,6 +215,18 @@ static inline void xeno_norm_freqs(const uint32_t counts[256], uint16_t norm[256
 }
 
 static inline size_t xeno_tans10_comp(const uint8_t *in, size_t N, uint8_t *out, uint8_t *scratch) {
+    // The 8-lane codec processes N/8 groups: pad the tail (issue #31).
+    // Contract: decomp must be called with the SAME N; old N%8 streams that
+    // dropped the tail are not decodable by the fixed decomp.
+    if (N & 7) {
+        size_t Np = (N + 7) & ~(size_t)7;
+        uint8_t *p = (uint8_t *)malloc(Np);
+        if (!p) return 0;
+        memcpy(p, in, N); memset(p + N, in[N - 1], Np - N);
+        size_t r = xeno_tans10_comp(p, Np, out, scratch);
+        free(p);
+        return r;
+    }
     const uint32_t L=1024, SP=643;
     uint32_t cnt[256]={0}; for(size_t i=0;i<N;i++) cnt[in[i]]++;
     uint16_t norm[256]; xeno_norm_freqs(cnt,norm,L);
@@ -238,6 +256,16 @@ static inline size_t xeno_tans10_comp(const uint8_t *in, size_t N, uint8_t *out,
 }
 
 static inline void xeno_tans10_decomp(const uint8_t *in, size_t N, uint8_t *out) {
+    // Mirror of the tail padding in comp (issue #31): decode Np, keep N.
+    if (N & 7) {
+        size_t Np = (N + 7) & ~(size_t)7;
+        uint8_t *t = (uint8_t *)malloc(Np);
+        if (!t) return;
+        xeno_tans10_decomp(in, Np, t);
+        memcpy(out, t, N);
+        free(t);
+        return;
+    }
     if(in[0]==0xFF){ memset(out,in[1],N); return; }
     const uint32_t L=1024, SP=643;
     uint16_t norm[256]={0}, ns=(uint16_t)in[1]+1; size_t pos=2;

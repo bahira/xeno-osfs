@@ -276,13 +276,38 @@ static int unit_range(entry_t *e, uint64_t u, uint64_t *s, uint64_t *e2) {
 static int unit_pwritten(entry_t *e, uint64_t u) { return (e->pwritten[u>>3] >> (u&7)) & 1; }
 static void unit_mark_pwrote(entry_t *e, uint64_t u) { e->pwritten[u>>3] |= (uint8_t)(1u << (u&7)); }
 static void unit_unmark_pwrote(entry_t *e, uint64_t u) { e->pwritten[u>>3] &= (uint8_t)~(1u << (u&7)); }
+static int v7_blk_safe(const uint8_t *xbuf, uint64_t o, size_t xsz) {
+    const size_t min_blk = sizeof(XenoV7Hdr) + (XENO_V7_BLK / 2) + XENO_V7_BLK;
+    if (o > xsz || xsz - o < min_blk) return 0;
+    const XenoV7Hdr *h = (const XenoV7Hdr *)(xbuf + o);
+    if (h->n_exc > XENO_V7_BLK) return 0;
+    if (h->n_exc > 0) {
+        if (h->exc_off < min_blk) return 0;
+        uint64_t end = o + (uint64_t)h->exc_off + (uint64_t)h->n_exc * sizeof(XenoV7Exc);
+        if (end < o || end > xsz) return 0;
+        const XenoV7Exc *exc = (const XenoV7Exc *)(xbuf + o + h->exc_off);
+        for (uint32_t k = 0; k < h->n_exc; k++) {
+            if (exc[k].idx >= XENO_V7_BLK) return 0;
+        }
+    }
+    return 1;
+}
+static __attribute__((noinline)) int v7_dec_guarded(const uint8_t *xbuf, uint64_t o, size_t xsz, uint16_t *out) {
+    if (!v7_blk_safe(xbuf, o, xsz)) return -1;
+    sigjmp_buf jb; sigjmp_buf *volatile prev = tl_guard;
+    if (sigsetjmp(jb, 0)) { tl_guard = prev; return -1; }
+    tl_guard = &jb;
+    v7_dec_blk(xbuf + o, out);
+    tl_guard = prev;
+    return 0;
+}
 static __attribute__((noinline)) int unit_decode_raw(entry_t *e, uint64_t u) {
     uint64_t s = 0, e2 = 0;
     if (unit_range(e, u, &s, &e2) != 0) return -1;
     int rc = 0;
     if (e->kind == 1) {
         uint64_t o = offs_at(e->xbuf, 24, u);
-        if (o >= e->xsz) rc = -1;
+        if (!v7_blk_safe(e->xbuf, o, e->xsz)) rc = -1;
         else xeno_v7_dec_blk(e->xbuf + o, (uint16_t *)e->cc_buf);
     } else {
         uint64_t o = offs_at(e->xbuf, 20, u);
@@ -601,36 +626,38 @@ static int open_xeno(const char *path) {
                 unit_mark_pwrote(e, u);
             }
         } else {
-            // XNFS v1 / XNF2 : blocs parallèles vers mapping pad-then-truncate
+            // XNFS v1 / XNF2 : blocs parallèles vers mapping pad-then-truncate (avec garde v7 + sigsetjmp par thread)
             uint64_t pad = ((e->orig + V7_BLK_BYTES - 1) / V7_BLK_BYTES) * V7_BLK_BYTES;
             if (pad > e->orig) syscall(__NR_ftruncate, e->own_fd, (off_t)pad);
             void *m = mmap(NULL, (size_t)pad, PROT_READ|PROT_WRITE, MAP_SHARED, e->own_fd, 0);
             if (m == MAP_FAILED) goto fail;
-            volatile int bad = 0;
+            int bad = 0;
             if (e->kind == 0) {
                 #pragma omp parallel for schedule(static)
                 for (int64_t b = 0; b < (int64_t)e->n_units; b++) {
-                    if (bad) continue;
+                    if (__atomic_load_n(&bad, __ATOMIC_RELAXED)) continue;
                     uint64_t o = offs_at(xbuf, 20, (uint64_t)b);
-                    if (o >= xsz) { bad = 1; continue; }
-                    v7_dec_blk(xbuf + o, (uint16_t *)m + b*V7_BLK);
+                    if (v7_dec_guarded(xbuf, o, xsz, (uint16_t *)m + b*V7_BLK) != 0)
+                        __atomic_store_n(&bad, 1, __ATOMIC_RELAXED);
                 }
             } else {
                 if (e->shift == 1) ((uint8_t *)m)[0] = xbuf[24 + e->n_units*8];
                 #pragma omp parallel for schedule(static)
                 for (int64_t b = 0; b < (int64_t)e->n_units; b++) {
-                    if (bad) continue;
+                    if (__atomic_load_n(&bad, __ATOMIC_RELAXED)) continue;
                     uint64_t o = offs_at(xbuf, 24, (uint64_t)b);
-                    if (o >= xsz) { bad = 1; continue; }
                     uint16_t tmp[V7_BLK];
-                    v7_dec_blk(xbuf + o, tmp); // words -> buffer aligné puis memcpy par octets
+                    if (v7_dec_guarded(xbuf, o, xsz, tmp) != 0) { // words -> buffer aligné puis memcpy par octets
+                        __atomic_store_n(&bad, 1, __ATOMIC_RELAXED);
+                        continue;
+                    }
                     uint64_t at = e->shift + (uint64_t)b*V7_BLK_BYTES;
                     size_t wn = (e->orig - at) / 2; if (wn > V7_BLK) wn = V7_BLK;
                     memcpy((uint8_t *)m + at, tmp, wn*2);
                 }
             }
             munmap(m, (size_t)pad);
-            if (bad) goto fail;
+            if (__atomic_load_n(&bad, __ATOMIC_RELAXED)) goto fail;
             if (pad > e->orig) syscall(__NR_ftruncate, e->own_fd, (off_t)e->orig);
         }
     }
