@@ -1,5 +1,5 @@
-#!/usr/bin/env bash
-# osfs_vm_test.sh — End-to-end proof for XVM (XENO Virtual Tensor Machine):
+﻿#!/usr/bin/env bash
+# osfs_vm_test.sh â€” End-to-end proof for XVM (XENO Virtual Tensor Machine):
 #   1. Runs a 16-layer Transformer-FFN bytecode program (XL + SPEAR kernels) over a
 #      32 MiB virtual BF16 weight bank inside a 2 MiB XENO-OS lazy memfd budget
 #      (16x overcommit via PROT_NONE/SIGSEGV + FALLOC_FL_PUNCH_HOLE, zero-copy mmap).
@@ -82,6 +82,7 @@ XENO_PRUNE=$(LD_PRELOAD="$XP" "$XVM" run "$TD/vm_weights.bin" --mmap --layers 16
 XENO_FAST=$(LD_PRELOAD="$XP" "$XVM" run "$TD/vm_weights.bin" --mmap --layers 16 --mode fast)
 XENO_TRAIN_SPIRAL=$(LD_PRELOAD="$XP" "$XVM" train --weights "$TD/vm_weights.bin" --mmap --dataset spiral --epochs 600 --lr 0.015)
 XENO_TRAIN_POLY=$(LD_PRELOAD="$XP" "$XVM" train --weights "$TD/vm_weights.bin" --mmap --dataset poly --epochs 600 --lr 0.015)
+XENO_TRAIN_LM=$(LD_PRELOAD="$XP" "$XVM" train --weights "$TD/vm_weights.bin" --mmap --dataset tiny_lm --epochs 400 --lr 0.02)
 
 echo "  xeno stdio: $XENO_STDIO"
 echo "  xeno mmap : $XENO_MMAP"
@@ -90,6 +91,7 @@ echo "  xeno fast : $XENO_FAST"
 echo "== XVM tiny-dataset training over compressed 2 MiB XENO-OS frozen backbone =="
 echo "$XENO_TRAIN_SPIRAL"
 echo "$XENO_TRAIN_POLY"
+echo "$XENO_TRAIN_LM"
 
 norm_fields() { echo "$1" | sed -E 's/io=[^ ]+ //; s/ ms=[^ ]+$//'; }
 norm_train() { echo "$1" | sed -E 's/ ms=[^ ]+ speedup=[^ ]+ / /g'; }
@@ -102,6 +104,7 @@ chk_hash() { echo "$1" | sed -n 's/.*\(top1=[^ ]* checksum=[^ ]* out_hash=[^ ]*\
 echo "$XENO_TRAIN_SPIRAL" | grep -q 'lossN=0\.00' || { echo "EXPECTED spiral convergence lossN=0.00*"; exit 1; }
 echo "$XENO_TRAIN_SPIRAL" | grep -q 'acc=100\.0%' || { echo "EXPECTED spiral 100% accuracy"; exit 1; }
 echo "$XENO_TRAIN_POLY" | grep -q 'lossN=0\.00' || { echo "EXPECTED poly convergence lossN=0.00*"; exit 1; }
+echo "$XENO_TRAIN_LM" | grep -q 'acc=100\.0%' || { echo "EXPECTED tiny_lm 100% accuracy"; exit 1; }
 
 # Verify bound pruning skips cold tiles while preserving exact checksum & out_hash
 [ "$(chk_hash "$RAW_MMAP")" = "$(chk_hash "$XENO_PRUNE")" ] || { echo "PRUNE DRIFT!"; exit 1; }

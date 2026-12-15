@@ -335,15 +335,52 @@ int xvm_exec(XvmState *st, const XvmProgram *prog, XvmBank *bank, const float *i
     return 0;
 }
 
-#define XVM_TR_B 64u
-#define XVM_TR_D 32u
-#define XVM_TR_H 64u
+#define XVM_TR_B  64u
+#define XVM_TR_D  32u
+#define XVM_TR_H  64u
+#define XVM_TR_C  16u
 #define XVM_TR_W1 (XVM_TR_D * XVM_TR_H)
+#define XVM_TR_W2 (XVM_TR_H * XVM_TR_C)
 
-static void tr_make_dataset(const char *dataset_name, float X[XVM_TR_B][XVM_TR_D], float Y[XVM_TR_B]) {
+static uint8_t lm_char_tok(char ch) {
+    switch (ch) {
+    case ' ': return 0;  case 'e': return 1;  case 't': return 2;  case 'a': return 3;
+    case 'o': return 4;  case 'n': return 5;  case 'r': return 6;  case 's': return 7;
+    case 'i': return 8;  case 'c': return 9;  case 'm': return 10; case 'x': return 11;
+    case 'd': return 12; case 'f': return 13; case 'l': return 14; default:  return 15;
+    }
+}
+
+static void tr_make_dataset(const char *dataset_name, float X[XVM_TR_B][XVM_TR_D],
+                            float Y[XVM_TR_B], uint8_t Y_tok[XVM_TR_B]) {
     int is_poly = (!strcmp(dataset_name, "poly"));
+    int is_lm   = (!strcmp(dataset_name, "tiny_lm"));
+    if (is_lm) {
+        const char *txt =
+            "the xeno virtual tensor machine executes out of core compressed weights "
+            "inside two megabytes of ram without copying tiles. ";
+        size_t len = strlen(txt);
+        for (size_t i = 0; i < XVM_TR_B; ++i) {
+            memset(X[i], 0, XVM_TR_D * sizeof(float));
+            uint8_t t0 = lm_char_tok(txt[(i + 0u) % len]);
+            uint8_t t1 = lm_char_tok(txt[(i + 1u) % len]);
+            uint8_t t2 = lm_char_tok(txt[(i + 2u) % len]);
+            uint8_t t3 = lm_char_tok(txt[(i + 3u) % len]);
+            uint8_t tn = lm_char_tok(txt[(i + 4u) % len]);
+            X[i][t0] += 1.0f;
+            X[i][16u + (t1 & 7u)] += 0.7f;
+            X[i][24u + (t2 & 3u)] += 0.5f;
+            X[i][28u + (t3 & 3u)] += 0.4f;
+            /* Disambiguate repeated local windows via smooth positional phase */
+            X[i][((i * 5u) & 31u)] += 0.25f;
+            Y[i] = (float)tn;
+            Y_tok[i] = tn;
+        }
+        return;
+    }
     uint32_t s = is_poly ? 9911u : 7733u;
     for (size_t i = 0; i < XVM_TR_B; ++i) {
+        Y_tok[i] = 0;
         if (!is_poly) {
             /* 2D non-linear two-arm spiral embedded in D=32 features */
             int cls = (int)(i & 1u);
@@ -424,16 +461,27 @@ static void tr_libm_adamw(float *p, const float *g, float *m, float *v,
 
 static void tr_one_mode(int mode_id, const char *mode_label, const char *dataset_name,
                         const float X[XVM_TR_B][XVM_TR_D], const float Y[XVM_TR_B],
+                        const uint8_t Y_tok[XVM_TR_B],
                         int epochs, float lr, double ref_ms, XvmTrainRow *row) {
+    int is_lm = (!strcmp(dataset_name, "tiny_lm"));
     float w1[XVM_TR_W1], g1[XVM_TR_W1], m1[XVM_TR_W1], v1[XVM_TR_W1];
     float b1[XVM_TR_H], gb1[XVM_TR_H], mb1[XVM_TR_H], vb1[XVM_TR_H];
-    float w2[XVM_TR_H], g2[XVM_TR_H], m2[XVM_TR_H], v2[XVM_TR_H];
-    float b2 = 0.0f, gb2 = 0.0f, mb2 = 0.0f, vb2 = 0.0f;
+    float w2[XVM_TR_W2], g2[XVM_TR_W2], m2[XVM_TR_W2], v2[XVM_TR_W2];
+    float b2[XVM_TR_C], gb2[XVM_TR_C], mb2[XVM_TR_C], vb2[XVM_TR_C];
 
     memset(m1, 0, sizeof m1); memset(v1, 0, sizeof v1);
     memset(mb1, 0, sizeof mb1); memset(vb1, 0, sizeof vb1);
     memset(m2, 0, sizeof m2); memset(v2, 0, sizeof v2);
-    tr_init_params(w1, b1, w2, &b2);
+    memset(mb2, 0, sizeof mb2); memset(vb2, 0, sizeof vb2);
+    memset(b2, 0, sizeof b2);
+    tr_init_params(w1, b1, w2, &b2[0]);
+    if (is_lm) {
+        uint32_t s = 24680u;
+        for (size_t i = 0; i < XVM_TR_W2; ++i) {
+            s = s * 1664525u + 1013904223u;
+            w2[i] = 0.08f * (((float)((s >> 16) & 0xFFFFu) / 32768.0f) - 1.0f);
+        }
+    }
 
     float loss0 = 0.0f, lossN = 0.0f, last_acc = 0.0f;
     float bc1_p = 1.0f, bc2_p = 1.0f;
@@ -444,7 +492,7 @@ static void tr_one_mode(int mode_id, const char *mode_label, const char *dataset
         memset(g1, 0, sizeof g1);
         memset(gb1, 0, sizeof gb1);
         memset(g2, 0, sizeof g2);
-        gb2 = 0.0f;
+        memset(gb2, 0, sizeof gb2);
         float ep_loss = 0.0f;
         int ok_cnt = 0;
 
@@ -459,18 +507,51 @@ static void tr_one_mode(int mode_id, const char *mode_label, const char *dataset
             if (mode_id < 0) tr_libm_fwd_act(h, z);
             else xl_xvm_tr_fwd_act(h, z, mode_id);
 
-            float pred = b2;
-            for (size_t j = 0; j < XVM_TR_H; ++j) pred += h[j] * w2[j];
+            if (is_lm) {
+                float logits[XVM_TR_C], probs[XVM_TR_C];
+                float lmax = -1e30f;
+                size_t best_c = 0;
+                for (size_t c = 0; c < XVM_TR_C; ++c) {
+                    float acc = b2[c];
+                    for (size_t j = 0; j < XVM_TR_H; ++j) acc += h[j] * w2[j * XVM_TR_C + c];
+                    logits[c] = acc;
+                    if (acc > lmax) { lmax = acc; best_c = c; }
+                }
+                float psum = 0.0f;
+                for (size_t c = 0; c < XVM_TR_C; ++c) {
+                    float p = expf(logits[c] - lmax);
+                    probs[c] = p;
+                    psum += p;
+                }
+                float inv_p = 1.0f / psum;
+                for (size_t c = 0; c < XVM_TR_C; ++c) probs[c] *= inv_p;
+                uint8_t tgt = Y_tok[bi];
+                ep_loss += -logf(probs[tgt] > 1e-9f ? probs[tgt] : 1e-9f) * invB;
+                if (best_c == (size_t)tgt) ok_cnt++;
 
-            float err = pred - Y[bi];
-            ep_loss += err * err * invB;
-            if ((pred >= 0.0f && Y[bi] > 0.0f) || (pred < 0.0f && Y[bi] < 0.0f)) ok_cnt++;
+                memset(dh, 0, sizeof dh);
+                for (size_t c = 0; c < XVM_TR_C; ++c) {
+                    float dl = (probs[c] - (c == (size_t)tgt ? 1.0f : 0.0f)) * invB;
+                    gb2[c] += dl;
+                    for (size_t j = 0; j < XVM_TR_H; ++j) {
+                        g2[j * XVM_TR_C + c] += dl * h[j];
+                        dh[j] += dl * w2[j * XVM_TR_C + c];
+                    }
+                }
+            } else {
+                float pred = b2[0];
+                for (size_t j = 0; j < XVM_TR_H; ++j) pred += h[j] * w2[j];
 
-            float dpred = 2.0f * err * invB;
-            gb2 += dpred;
-            for (size_t j = 0; j < XVM_TR_H; ++j) {
-                g2[j] += dpred * h[j];
-                dh[j] = dpred * w2[j];
+                float err = pred - Y[bi];
+                ep_loss += err * err * invB;
+                if ((pred >= 0.0f && Y[bi] > 0.0f) || (pred < 0.0f && Y[bi] < 0.0f)) ok_cnt++;
+
+                float dpred = 2.0f * err * invB;
+                gb2[0] += dpred;
+                for (size_t j = 0; j < XVM_TR_H; ++j) {
+                    g2[j] += dpred * h[j];
+                    dh[j] = dpred * w2[j];
+                }
             }
             if (mode_id < 0) tr_libm_bwd_act(dz, dh, z);
             else xl_xvm_tr_bwd_act(dz, dh, z, mode_id);
@@ -486,16 +567,18 @@ static void tr_one_mode(int mode_id, const char *mode_label, const char *dataset
         bc1_p *= 0.9f; bc2_p *= 0.999f;
         float bc1 = 1.0f - bc1_p;
         float bc2 = 1.0f - bc2_p;
+        size_t w2n = is_lm ? XVM_TR_W2 : XVM_TR_H;
+        size_t b2n = is_lm ? XVM_TR_C  : 1u;
         if (mode_id < 0) {
             tr_libm_adamw(w1, g1, m1, v1, lr, bc1, bc2, 1e-4f, XVM_TR_W1);
             tr_libm_adamw(b1, gb1, mb1, vb1, lr, bc1, bc2, 0.0f, XVM_TR_H);
-            tr_libm_adamw(w2, g2, m2, v2, lr, bc1, bc2, 1e-4f, XVM_TR_H);
-            tr_libm_adamw(&b2, &gb2, &mb2, &vb2, lr, bc1, bc2, 0.0f, 1u);
+            tr_libm_adamw(w2, g2, m2, v2, lr, bc1, bc2, 1e-4f, w2n);
+            tr_libm_adamw(b2, gb2, mb2, vb2, lr, bc1, bc2, 0.0f, b2n);
         } else {
             xl_xvm_tr_adamw(w1, g1, m1, v1, lr, bc1, bc2, 1e-4f, XVM_TR_W1);
             xl_xvm_tr_adamw(b1, gb1, mb1, vb1, lr, bc1, bc2, 0.0f, XVM_TR_H);
-            xl_xvm_tr_adamw(w2, g2, m2, v2, lr, bc1, bc2, 1e-4f, XVM_TR_H);
-            xl_xvm_tr_adamw(&b2, &gb2, &mb2, &vb2, lr, bc1, bc2, 0.0f, 1u);
+            xl_xvm_tr_adamw(w2, g2, m2, v2, lr, bc1, bc2, 1e-4f, w2n);
+            xl_xvm_tr_adamw(b2, gb2, mb2, vb2, lr, bc1, bc2, 0.0f, b2n);
         }
         if (ep == 0) loss0 = ep_loss;
         lossN = ep_loss;
@@ -506,14 +589,14 @@ static void tr_one_mode(int mode_id, const char *mode_label, const char *dataset
     uint64_t wh = 14695981039346656037ULL;
     wh = fnv1a_bytes(w1, sizeof w1, wh);
     wh = fnv1a_bytes(b1, sizeof b1, wh);
-    wh = fnv1a_bytes(w2, sizeof w2, wh);
-    wh = fnv1a_bytes(&b2, sizeof b2, wh);
+    wh = fnv1a_bytes(w2, (is_lm ? XVM_TR_W2 : XVM_TR_H) * sizeof(float), wh);
+    wh = fnv1a_bytes(b2, (is_lm ? XVM_TR_C : 1u) * sizeof(float), wh);
 
     memset(row, 0, sizeof *row);
     snprintf(row->mode_name, sizeof row->mode_name, "%s", mode_label);
     row->loss0 = loss0;
     row->lossN = lossN;
-    row->acc_pct = (!strcmp(dataset_name, "spiral")) ? last_acc : 0.0f;
+    row->acc_pct = (!strcmp(dataset_name, "spiral") || is_lm) ? last_acc : 0.0f;
     row->elapsed_ms = ms;
     row->speedup_vs_libm = (ref_ms > 0.0 && ms > 0.0) ? (ref_ms / ms) : 1.0;
     row->weights_hash = wh;
@@ -524,7 +607,8 @@ int xvm_run_train(const char *weights_path, int use_mmap,
                   int which_mode, XvmTrainRow *rows, int *n_rows) {
     float X[XVM_TR_B][XVM_TR_D];
     float Y[XVM_TR_B];
-    tr_make_dataset(dataset_name, X, Y);
+    uint8_t Y_tok[XVM_TR_B];
+    tr_make_dataset(dataset_name, X, Y, Y_tok);
 
     if (weights_path && weights_path[0]) {
         XvmBank bank;
@@ -548,7 +632,7 @@ int xvm_run_train(const char *weights_path, int use_mmap,
     double ref_ms = 0.0;
     for (int k = 0; k < 4; ++k) {
         if (which_mode >= -1 && ids[k] != which_mode) continue;
-        tr_one_mode(ids[k], lbls[k], dataset_name, X, Y, epochs, lr, ref_ms, &rows[count]);
+        tr_one_mode(ids[k], lbls[k], dataset_name, X, Y, Y_tok, epochs, lr, ref_ms, &rows[count]);
         if (ids[k] == -1) ref_ms = rows[count].elapsed_ms;
         count++;
     }
