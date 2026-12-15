@@ -1,0 +1,332 @@
+/* xvm.c — XENO Virtual Tensor Machine execution engine. */
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#define _FILE_OFFSET_BITS 64
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#else
+#include <windows.h>
+#endif
+
+#include "xvm.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Kernels emitted directly from osfs/vm/xvm_kernels.xl via xeno-lang/xlc.py */
+extern double xl_xvm_bf16_tile_gemv(float *restrict out, uint16_t *restrict w_bf16, float *restrict x);
+extern float xl_xvm_tile_max_row_l2(uint16_t *w_bf16);
+extern float xl_xvm_vec_l2(float *x);
+extern void xl_xvm_rmsnorm(float *restrict out, float *restrict x, float eps);
+extern void xl_xvm_act_exact(float *restrict out, float *restrict x, int32_t kind);
+extern void xl_xvm_act_spear_fast(float *restrict out, float *restrict x, int32_t kind);
+extern void xl_xvm_swiglu_exact(float *restrict out, float *restrict g, float *restrict u);
+extern void xl_xvm_swiglu_fast(float *restrict out, float *restrict g, float *restrict u);
+extern void xl_xvm_add_vec(float *restrict out, float *restrict a, float *restrict b);
+extern size_t xl_xvm_softmax_argmax(float *restrict probs, float *restrict logits);
+
+#define XVMI_MAGIC "XVMI"
+
+static double now_ms(void) {
+#ifdef _WIN32
+    LARGE_INTEGER freq, cnt;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&cnt);
+    return (double)cnt.QuadPart * 1000.0 / (double)freq.QuadPart;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1.0e6;
+#endif
+}
+
+static uint64_t fnv1a_bytes(const void *p, size_t nbytes, uint64_t h) {
+    const uint8_t *b = (const uint8_t *)p;
+    for (size_t i = 0; i < nbytes; ++i) {
+        h ^= b[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static uint16_t *bank_tile_ptr(XvmBank *b, size_t tile_idx) {
+    if (tile_idx >= b->n_tiles) return NULL;
+    if (b->use_mmap) {
+        return (uint16_t *)((uintptr_t)(b->mmap_base + tile_idx * XVM_TILE_BYTES));
+    }
+    FILE *f = (FILE *)b->file_ptr;
+#ifdef _WIN32
+    if (_fseeki64(f, (__int64)(tile_idx * XVM_TILE_BYTES), SEEK_SET) != 0) return NULL;
+#else
+    if (fseeko(f, (off_t)(tile_idx * XVM_TILE_BYTES), SEEK_SET) != 0) return NULL;
+#endif
+    if (fread(b->scratch_tile, 1, XVM_TILE_BYTES, f) != XVM_TILE_BYTES) return NULL;
+    return b->scratch_tile;
+}
+
+static float *load_xvmi(const char *xvmi_path, size_t expected_tiles) {
+    FILE *f = fopen(xvmi_path, "rb");
+    if (!f) return NULL;
+    char magic[4];
+    uint32_t ver = 0;
+    uint64_t n = 0;
+    if (fread(magic, 1, 4, f) != 4 || memcmp(magic, XVMI_MAGIC, 4) != 0 ||
+        fread(&ver, sizeof ver, 1, f) != 1 || ver != 1u ||
+        fread(&n, sizeof n, 1, f) != 1 || n != (uint64_t)expected_tiles) {
+        fclose(f);
+        return NULL;
+    }
+    float *l2 = (float *)malloc(expected_tiles * sizeof(float));
+    if (!l2) { fclose(f); return NULL; }
+    if (fread(l2, sizeof(float), expected_tiles, f) != expected_tiles) {
+        free(l2);
+        fclose(f);
+        return NULL;
+    }
+    fclose(f);
+    return l2;
+}
+
+int xvm_bank_open(XvmBank *b, const char *path, int use_mmap, const char *xvmi_path) {
+    memset(b, 0, sizeof *b);
+    b->use_mmap = use_mmap ? 1 : 0;
+
+    if (use_mmap) {
+#ifdef _WIN32
+        HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h == INVALID_HANDLE_VALUE) return -1;
+        LARGE_INTEGER lsz;
+        if (!GetFileSizeEx(h, &lsz) || lsz.QuadPart <= 0) { CloseHandle(h); return -1; }
+        b->total_bytes = (uint64_t)lsz.QuadPart;
+        HANDLE mh = CreateFileMappingA(h, NULL, PAGE_READONLY, 0, 0, NULL);
+        void *view = mh ? MapViewOfFile(mh, FILE_MAP_READ, 0, 0, 0) : NULL;
+        if (!view) {
+            if (mh) CloseHandle(mh);
+            CloseHandle(h);
+            return -1;
+        }
+        b->os_handle0 = (void *)h;
+        b->os_handle1 = (void *)mh;
+        b->mmap_base = (const uint8_t *)view;
+#else
+        int fd = open(path, O_RDONLY);
+        if (fd < 0) return -1;
+        struct stat st;
+        if (fstat(fd, &st) != 0 || st.st_size <= 0) { close(fd); return -1; }
+        b->total_bytes = (uint64_t)st.st_size;
+        void *view = mmap(NULL, (size_t)b->total_bytes, PROT_READ, MAP_SHARED, fd, 0);
+        if (view == MAP_FAILED) { close(fd); return -1; }
+        b->os_handle0 = (void *)(intptr_t)fd;
+        b->mmap_base = (const uint8_t *)view;
+#endif
+    } else {
+        FILE *f = fopen(path, "rb");
+        if (!f) return -1;
+#ifdef _WIN32
+        if (_fseeki64(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
+        __int64 fsz = _ftelli64(f);
+        if (fsz <= 0 || _fseeki64(f, 0, SEEK_SET) != 0) { fclose(f); return -1; }
+        b->total_bytes = (uint64_t)fsz;
+#else
+        if (fseeko(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
+        off_t fsz = ftello(f);
+        if (fsz <= 0 || fseeko(f, 0, SEEK_SET) != 0) { fclose(f); return -1; }
+        b->total_bytes = (uint64_t)fsz;
+#endif
+        b->scratch_tile = (uint16_t *)malloc(XVM_TILE_BYTES);
+        if (!b->scratch_tile) { fclose(f); return -1; }
+        b->file_ptr = (void *)f;
+    }
+
+    b->n_tiles = (size_t)(b->total_bytes / XVM_TILE_BYTES);
+    if (b->n_tiles == 0) { xvm_bank_close(b); return -1; }
+
+    if (xvmi_path && xvmi_path[0]) {
+        b->tile_l2 = load_xvmi(xvmi_path, b->n_tiles);
+        if (!b->tile_l2) { xvm_bank_close(b); return -1; }
+    }
+    return 0;
+}
+
+void xvm_bank_close(XvmBank *b) {
+    if (!b) return;
+    if (b->use_mmap) {
+#ifdef _WIN32
+        if (b->mmap_base) UnmapViewOfFile((LPCVOID)b->mmap_base);
+        if (b->os_handle1) CloseHandle((HANDLE)b->os_handle1);
+        if (b->os_handle0) CloseHandle((HANDLE)b->os_handle0);
+#else
+        if (b->mmap_base && b->total_bytes) munmap((void *)b->mmap_base, (size_t)b->total_bytes);
+        if (b->os_handle0) close((int)(intptr_t)b->os_handle0);
+#endif
+    } else {
+        if (b->file_ptr) fclose((FILE *)b->file_ptr);
+        free(b->scratch_tile);
+    }
+    free(b->tile_l2);
+    memset(b, 0, sizeof *b);
+}
+
+int xvm_write_index(const char *weights_path, const char *xvmi_path, int use_mmap) {
+    XvmBank b;
+    if (xvm_bank_open(&b, weights_path, use_mmap, NULL) != 0) return -1;
+    FILE *out = fopen(xvmi_path, "wb");
+    if (!out) { xvm_bank_close(&b); return -1; }
+
+    uint32_t ver = 1u;
+    uint64_t n = (uint64_t)b.n_tiles;
+    int rc = 0;
+    if (fwrite(XVMI_MAGIC, 1, 4, out) != 4 ||
+        fwrite(&ver, sizeof ver, 1, out) != 1 ||
+        fwrite(&n, sizeof n, 1, out) != 1) {
+        rc = -1;
+    } else {
+        for (size_t t = 0; t < b.n_tiles; ++t) {
+            uint16_t *w = bank_tile_ptr(&b, t);
+            if (!w) { rc = -1; break; }
+            float l2 = xl_xvm_tile_max_row_l2(w);
+            if (fwrite(&l2, sizeof l2, 1, out) != 1) { rc = -1; break; }
+        }
+    }
+    if (fclose(out) != 0) rc = -1;
+    xvm_bank_close(&b);
+    return rc;
+}
+
+void xvm_prog_init(XvmProgram *p) {
+    memset(p, 0, sizeof *p);
+}
+
+int xvm_prog_emit(XvmProgram *p, XvmInsn insn) {
+    if (p->count >= XVM_MAX_INSNS) return -1;
+    p->insns[p->count++] = insn;
+    return 0;
+}
+
+int xvm_build_mlp_program(XvmProgram *p, size_t n_tiles, int layers,
+                          XvmMathMode mode, float prune_eps, int act_kind) {
+    if (n_tiles == 0 || layers <= 0) return -1;
+    xvm_prog_init(p);
+
+    /* A GEMV across XVM_COLS (1024) outputs requires 4 tiles (4 * 256 rows). */
+    size_t tiles_per_proj = (n_tiles >= 4) ? 4 : n_tiles;
+    size_t cursor = 0;
+    int sp = (mode == XVM_MODE_SPEAR_FAST) ? 1 : 0;
+
+    for (int l = 0; l < layers; ++l) {
+        XvmInsn rms = {XVM_OP_RMSNORM, 1, 0, 0, 0, 0, 1e-5f, 0};
+        if (xvm_prog_emit(p, rms) != 0) return -1;
+
+        /* Gate projection -> reg[2] */
+        XvmInsn gate = {XVM_OP_GEMV_BF16, 2, 1, 0, (uint32_t)cursor, (uint32_t)tiles_per_proj, prune_eps, 0};
+        if (xvm_prog_emit(p, gate) != 0) return -1;
+        cursor = (cursor + tiles_per_proj) % n_tiles;
+
+        /* Up projection -> reg[3] */
+        XvmInsn up = {XVM_OP_GEMV_BF16, 3, 1, 0, (uint32_t)cursor, (uint32_t)tiles_per_proj, prune_eps, 0};
+        if (xvm_prog_emit(p, up) != 0) return -1;
+        cursor = (cursor + tiles_per_proj) % n_tiles;
+
+        if (act_kind == XVM_ACT_SILU) {
+            XvmInsn sw = {XVM_OP_SWIGLU, 4, 2, 3, 0, 0, 0.0f, sp};
+            if (xvm_prog_emit(p, sw) != 0) return -1;
+        } else {
+            /* Non-SiLU activation benchmark path: act(reg[2]) -> reg[4], then scale by up */
+            XvmInsn act = {XVM_OP_ACT, 4, 2, 0, 0, 0, 0.0f, (act_kind & 0xFF) | (sp << 8)};
+            if (xvm_prog_emit(p, act) != 0) return -1;
+        }
+
+        /* Down projection -> reg[5] */
+        XvmInsn down = {XVM_OP_GEMV_BF16, 5, 4, 0, (uint32_t)cursor, (uint32_t)tiles_per_proj, prune_eps, 0};
+        if (xvm_prog_emit(p, down) != 0) return -1;
+        cursor = (cursor + tiles_per_proj) % n_tiles;
+
+        /* Residual update: reg[6] = reg[0] + reg[5], then swap into reg[0] via nop-free copy?
+         * Use reg[6] = reg[0] + reg[5] followed by next layer using reg[7].. cleanly copy via add/swap. */
+        XvmInsn res = {XVM_OP_ADD, 6, 0, 5, 0, 0, 0.0f, 0};
+        if (xvm_prog_emit(p, res) != 0) return -1;
+        /* Zero reg[5] reused safely: copy reg[6] -> reg[0] by setting iparam=1 on ADD(0, 6, zero) */
+        XvmInsn mv = {XVM_OP_ADD, 0, 6, 7, 0, 0, 0.0f, 1};
+        if (xvm_prog_emit(p, mv) != 0) return -1;
+    }
+
+    XvmInsn head = {XVM_OP_SOFTMAX_ARGMAX, 6, 0, 0, 0, 0, 0.0f, 0};
+    XvmInsn halt = {XVM_OP_HALT, 0, 0, 0, 0, 0, 0.0f, 0};
+    if (xvm_prog_emit(p, head) != 0 || xvm_prog_emit(p, halt) != 0) return -1;
+    return 0;
+}
+
+int xvm_exec(XvmState *st, const XvmProgram *prog, XvmBank *bank, const float *init_vec) {
+    memset(st, 0, sizeof *st);
+    st->out_hash = 14695981039346656037ULL;
+    memcpy(st->reg[0], init_vec, sizeof(st->reg[0]));
+
+    double t0 = now_ms();
+
+    for (size_t pc = 0; pc < prog->count; ++pc) {
+        const XvmInsn *in = &prog->insns[pc];
+        if (in->op == XVM_OP_HALT) break;
+
+        switch (in->op) {
+        case XVM_OP_NOP:
+            break;
+        case XVM_OP_RMSNORM:
+            xl_xvm_rmsnorm(st->reg[in->dst], st->reg[in->src0], in->fparam);
+            break;
+        case XVM_OP_GEMV_BF16: {
+            memset(st->reg[in->dst], 0, sizeof(st->reg[in->dst]));
+            float x_l2 = xl_xvm_vec_l2(st->reg[in->src0]);
+            for (uint32_t ti = 0; ti < in->tile_count; ++ti) {
+                size_t tid = ((size_t)in->tile_start + ti) % bank->n_tiles;
+                if (bank->tile_l2 && in->fparam > 0.0f) {
+                    /* Cauchy-Schwarz upper bound: never fault or decode skipped virtual pages! */
+                    if (bank->tile_l2[tid] * x_l2 <= in->fparam) {
+                        st->tiles_skipped++;
+                        continue;
+                    }
+                }
+                uint16_t *w = bank_tile_ptr(bank, tid);
+                if (!w) { st->rc = -2; return -1; }
+                size_t row_off = ((size_t)ti * XVM_ROWS) % XVM_COLS;
+                double c = xl_xvm_bf16_tile_gemv(st->reg[in->dst] + row_off, w, st->reg[in->src0]);
+                st->checksum += c;
+                st->tiles_touched++;
+            }
+            break;
+        }
+        case XVM_OP_ACT: {
+            int kind = in->iparam & 0xFF;
+            int sp = (in->iparam >> 8) & 1;
+            if (sp) xl_xvm_act_spear_fast(st->reg[in->dst], st->reg[in->src0], kind);
+            else xl_xvm_act_exact(st->reg[in->dst], st->reg[in->src0], kind);
+            break;
+        }
+        case XVM_OP_SWIGLU:
+            if (in->iparam) xl_xvm_swiglu_fast(st->reg[in->dst], st->reg[in->src0], st->reg[in->src1]);
+            else xl_xvm_swiglu_exact(st->reg[in->dst], st->reg[in->src0], st->reg[in->src1]);
+            break;
+        case XVM_OP_ADD:
+            xl_xvm_add_vec(st->reg[in->dst], st->reg[in->src0], st->reg[in->src1]);
+            break;
+        case XVM_OP_SOFTMAX_ARGMAX:
+            st->top1_idx = xl_xvm_softmax_argmax(st->reg[in->dst], st->reg[in->src0]);
+            st->out_hash = fnv1a_bytes(st->reg[in->dst], sizeof(st->reg[in->dst]), st->out_hash);
+            for (size_t i = 0; i < XVM_COLS; ++i) {
+                st->checksum += (double)st->reg[in->dst][i] * (double)(i + 1);
+            }
+            break;
+        default:
+            st->rc = -3;
+            return -1;
+        }
+    }
+
+    st->elapsed_ms = now_ms() - t0;
+    return 0;
+}

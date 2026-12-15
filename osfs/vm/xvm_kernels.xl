@@ -1,0 +1,133 @@
+// xvm_kernels.xl — XL-compiled tensor kernels for the XENO Virtual Machine (XVM)
+// Combines XENO-OS zero-copy BF16 virtual memory with vectorized SPEAR fast-math
+// and transcendental-free spear-kernels algebraic fast-slots.
+
+const XVM_ROWS: usize = 256
+const XVM_COLS: usize = 1024
+const XVM_TILE: usize = XVM_ROWS * XVM_COLS
+
+fn bf16_to_f32(w: u16) -> f32 {
+  return from_bits_f32(u32(w) << 16)
+}
+
+@export
+fn xvm_bf16_tile_gemv(out: f32[XVM_ROWS], w_bf16: u16[XVM_TILE], x: f32[XVM_COLS]) -> f64 {
+  let check: f64 = 0.0
+  for r in 0..XVM_ROWS {
+    let base: usize = r * XVM_COLS
+    let acc: f32 = 0.0
+    for c in 0..XVM_COLS {
+      acc += bf16_to_f32(w_bf16[base + c]) * x[c]
+    }
+    out[r] = acc
+    check += f64(acc) * f64(r + 1)
+  }
+  return check
+}
+
+@export
+fn xvm_tile_max_row_l2(w_bf16: u16[XVM_TILE]) -> f32 {
+  let best: f32 = 0.0
+  for r in 0..XVM_ROWS {
+    let base: usize = r * XVM_COLS
+    let ss: f32 = 0.0
+    for c in 0..XVM_COLS {
+      let v: f32 = bf16_to_f32(w_bf16[base + c])
+      ss += v * v
+    }
+    let rl2: f32 = sqrt(ss)
+    if rl2 > best { best = rl2 }
+  }
+  return best
+}
+
+@export
+fn xvm_vec_l2(x: f32[XVM_COLS]) -> f32 {
+  let ss: f32 = 0.0
+  for i in 0..XVM_COLS {
+    ss += x[i] * x[i]
+  }
+  return sqrt(ss)
+}
+
+@export
+fn xvm_rmsnorm(out: f32[XVM_COLS], x: f32[XVM_COLS], eps: f32) -> void {
+  let ss: f32 = 0.0
+  for i in 0..XVM_COLS {
+    ss += x[i] * x[i]
+  }
+  let inv: f32 = 1.0 / sqrt(ss / f32(XVM_COLS) + eps)
+  for i in 0..XVM_COLS {
+    out[i] = x[i] * inv
+  }
+}
+
+@export
+fn xvm_act_exact(out: f32[XVM_COLS], x: f32[XVM_COLS], kind: i32) -> void {
+  if kind == 0 {
+    for i in 0..XVM_COLS { out[i] = silu_fast(x[i]) }
+  } else if kind == 1 {
+    for i in 0..XVM_COLS { out[i] = gelu_fast(x[i]) }
+  } else if kind == 2 {
+    for i in 0..XVM_COLS { out[i] = mish(x[i]) }
+  } else if kind == 3 {
+    for i in 0..XVM_COLS { out[i] = softplus(x[i]) }
+  } else if kind == 4 {
+    for i in 0..XVM_COLS { out[i] = sigmoid_fast(x[i]) }
+  } else {
+    for i in 0..XVM_COLS { out[i] = normcdf(x[i]) }
+  }
+}
+
+@export
+fn xvm_act_spear_fast(out: f32[XVM_COLS], x: f32[XVM_COLS], kind: i32) -> void {
+  if kind == 0 {
+    for i in 0..XVM_COLS { out[i] = spear_fast_silu(x[i]) }
+  } else if kind == 1 {
+    for i in 0..XVM_COLS { out[i] = spear_fast_gelu(x[i]) }
+  } else if kind == 2 {
+    for i in 0..XVM_COLS { out[i] = spear_fast_mish(x[i]) }
+  } else if kind == 3 {
+    for i in 0..XVM_COLS { out[i] = spear_fast_softplus(x[i]) }
+  } else if kind == 4 {
+    for i in 0..XVM_COLS { out[i] = spear_fast_sigmoid(x[i]) }
+  } else {
+    for i in 0..XVM_COLS { out[i] = spear_fast_normcdf(x[i]) }
+  }
+}
+
+@export
+fn xvm_swiglu_exact(out: f32[XVM_COLS], g: f32[XVM_COLS], u: f32[XVM_COLS]) -> void {
+  for i in 0..XVM_COLS { out[i] = swiglu(g[i], u[i]) }
+}
+
+@export
+fn xvm_swiglu_fast(out: f32[XVM_COLS], g: f32[XVM_COLS], u: f32[XVM_COLS]) -> void {
+  for i in 0..XVM_COLS { out[i] = spear_fast_swiglu(g[i], u[i]) }
+}
+
+@export
+fn xvm_add_vec(out: f32[XVM_COLS], a: f32[XVM_COLS], b: f32[XVM_COLS]) -> void {
+  for i in 0..XVM_COLS { out[i] = a[i] + b[i] }
+}
+
+@export
+fn xvm_softmax_argmax(probs: f32[XVM_COLS], logits: f32[XVM_COLS]) -> usize {
+  let m: f32 = logits[0]
+  let best: usize = 0
+  for i in 1..XVM_COLS {
+    if logits[i] > m {
+      m = logits[i]
+      best = i
+    }
+  }
+  let s: f32 = 0.0
+  for i in 0..XVM_COLS {
+    let e: f32 = exp_fast(logits[i] - m)
+    probs[i] = e
+    s += e
+  }
+  let inv: f32 = 1.0 / s
+  for i in 0..XVM_COLS { probs[i] *= inv }
+  return best
+}

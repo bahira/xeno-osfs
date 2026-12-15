@@ -70,14 +70,11 @@ int main(int argc, char **argv) {
             return 1;
         }
         tiles = (size_t)(total_bytes / XL_TILE_BYTES);
-        uint16_t *tile = (uint16_t *)malloc(XL_TILE_BYTES);
-        if (!tile) return 1;
         for (size_t t = 0; t < tiles; t++) {
-            memcpy(tile, view + t * XL_TILE_BYTES, XL_TILE_BYTES);
-            checksum += xl_bf16_tile_gemv(out, tile, x);
+            uint16_t *w_tile = (uint16_t *)((const uint8_t *)view + t * XL_TILE_BYTES);
+            checksum += xl_bf16_tile_gemv(out, w_tile, x);
             out_hash = fnv1a_f32(out, XL_ROWS, out_hash);
         }
-        free(tile);
         UnmapViewOfFile(view);
         CloseHandle(mh);
         CloseHandle(h);
@@ -87,17 +84,15 @@ int main(int argc, char **argv) {
         struct stat st;
         if (fstat(fd, &st) != 0 || st.st_size <= 0) { perror("fstat"); close(fd); return 1; }
         total_bytes = (uint64_t)st.st_size;
-        void *view = mmap(NULL, (size_t)total_bytes, PROT_READ, MAP_PRIVATE, fd, 0);
+        void *view = mmap(NULL, (size_t)total_bytes, PROT_READ, MAP_SHARED, fd, 0);
         if (view == MAP_FAILED) { perror("mmap"); close(fd); return 1; }
         tiles = (size_t)(total_bytes / XL_TILE_BYTES);
-        uint16_t *tile = (uint16_t *)malloc(XL_TILE_BYTES);
-        if (!tile) return 1;
         for (size_t t = 0; t < tiles; t++) {
-            memcpy(tile, (const uint8_t *)view + t * XL_TILE_BYTES, XL_TILE_BYTES);
-            checksum += xl_bf16_tile_gemv(out, tile, x);
+            /* Zero-copy execution directly over faulted PROT_NONE/SIGSEGV lazy mmap pages */
+            uint16_t *w_tile = (uint16_t *)((const uint8_t *)view + t * XL_TILE_BYTES);
+            checksum += xl_bf16_tile_gemv(out, w_tile, x);
             out_hash = fnv1a_f32(out, XL_ROWS, out_hash);
         }
-        free(tile);
         munmap(view, (size_t)total_bytes);
         close(fd);
 #endif

@@ -22,10 +22,8 @@ if (-not (Test-Path ..\..\bin\xeno.exe)) {
     & $gcc -O2 -mavx2 -mbmi2 -mfma -I..\..\core ..\..\tests\xn27_pack.c -o ..\..\bin\xeno.exe -lm
     if ($LASTEXITCODE) { throw 'xeno.exe (xn27_pack) build failed' }
 }
-if (-not (Test-Path ..\..\bin\xenofs_pack.exe)) {
-    & $gcc -O2 -mavx2 -mbmi2 -mfma ..\xenofs_pack.c -o ..\..\bin\xenofs_pack.exe -lm
-    if ($LASTEXITCODE) { throw 'xenofs_pack.exe build failed' }
-}
+& $gcc -O2 -mavx2 -mbmi2 -mfma ..\xenofs_pack.c -o ..\..\bin\xenofs_pack.exe -lm
+if ($LASTEXITCODE) { throw 'xenofs_pack.exe build failed' }
 
 # 1. XN27 fixture: compress, remove original, verify stat + read through hook
 New-Item -ItemType Directory -Force _t | Out-Null
@@ -61,9 +59,11 @@ if ($LASTEXITCODE -ne 0 -or $cu.ToUpper() -notmatch $want) {
     throw "MISMATCH (certutil): $cu"
 }
 
-# 3. Genuine XL-compiled BF16 kernel running inside Windows XENO-OS (stdio + Win32 mmap)
+# 3. Genuine XL-compiled BF16 kernel + XVM VM running inside Windows XENO-OS (stdio + Win32 mmap)
 & $gcc -O2 -Wall -Wextra -I..\xl_bridge ..\xl_bridge\xl_xenos_host.c ..\xl_bridge\xl_bf16_kernel.c -o _t\xl_xenos_host.exe -lm
 if ($LASTEXITCODE) { Remove-Item _t -Recurse -Force; throw 'xl_xenos_host build failed' }
+& $gcc -std=c99 -O3 -mavx2 -mfma -ffast-math -Wall -Wextra -Werror -I..\xl_bridge -I..\vm ..\vm\xvm_kernels.c ..\vm\xvm.c ..\vm\xvm_cli.c -o _t\xvm.exe -lm
+if ($LASTEXITCODE) { Remove-Item _t -Recurse -Force; throw 'xvm build failed' }
 & $py -c "import math,struct;st=1337
 def rnd():
  global st; st^=(st<<13)&0xFFFFFFFF; st^=(st>>17); st^=(st<<5)&0xFFFFFFFF; return st
@@ -77,16 +77,26 @@ for i in range(n):
 open('_t/weights_bf16.bin','wb').write(d)"
 $rawStdio = (& .\_t\xl_xenos_host.exe _t\weights_bf16.bin | Select-Object -Last 1).Trim()
 $rawMmap  = (& .\_t\xl_xenos_host.exe _t\weights_bf16.bin --mmap | Select-Object -Last 1).Trim()
+$vmRawEx  = ((& .\_t\xvm.exe run _t\weights_bf16.bin --mmap --layers 8 --mode exact | Select-Object -Last 1) -replace ' ms=.*','')
+$vmRawSp  = ((& .\_t\xvm.exe run _t\weights_bf16.bin --mmap --layers 8 --mode fast | Select-Object -Last 1) -replace ' ms=.*','')
 & ..\..\bin\xenofs_pack.exe _t\weights_bf16.bin _t\weights_bf16.bin.xeno -v7 | Out-Null
 Remove-Item _t\weights_bf16.bin
 $xenoStdio = (& .\xenofs.exe .\_t\xl_xenos_host.exe _t\weights_bf16.bin | Select-Object -Last 1).Trim()
 $xenoMmap  = (& .\xenofs.exe .\_t\xl_xenos_host.exe _t\weights_bf16.bin --mmap | Select-Object -Last 1).Trim()
+$vmXenoEx  = ((& .\xenofs.exe .\_t\xvm.exe run _t\weights_bf16.bin --mmap --layers 8 --mode exact | Select-Object -Last 1) -replace ' ms=.*','')
+$vmXenoSp  = ((& .\xenofs.exe .\_t\xvm.exe run _t\weights_bf16.bin --mmap --layers 8 --mode fast | Select-Object -Last 1) -replace ' ms=.*','')
 "xl raw   : $rawStdio"
 "xl xenos : $xenoStdio"
+"xvm exact: $vmXenoEx"
+"xvm fast : $vmXenoSp"
 if ($rawStdio -ne $xenoStdio -or $rawMmap -ne $xenoMmap) {
     Remove-Item _t -Recurse -Force
     throw "MISMATCH (XL in XENO-OS): raw=[$rawStdio | $rawMmap] xeno=[$xenoStdio | $xenoMmap]"
 }
+if ($vmRawEx -ne $vmXenoEx -or $vmRawSp -ne $vmXenoSp) {
+    Remove-Item _t -Recurse -Force
+    throw "MISMATCH (XVM in XENO-OS): raw=[$vmRawEx | $vmRawSp] xeno=[$vmXenoEx | $vmXenoSp]"
+}
 
 Remove-Item _t -Recurse -Force
-'PASS: transparent stat + read + mmap + certutil + XL-in-XENO-OS bit-exact (XN27 + XNF2)'
+'PASS: transparent stat + read + mmap + certutil + XL/XVM-in-XENO-OS bit-exact (XN27 + XNF2)'

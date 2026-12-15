@@ -38,11 +38,12 @@ static uint64_t slurp(const char *p, uint8_t **buf) {
     fclose(fi); *buf = b; return (uint64_t)ls;
 }
 
-// couverture du LUT top-15 sur l'octet (w>>7) échantillonné depuis l'offset `shift`
+// couverture du LUT top-15 sur l'octet (w>>7) échantillonné uniformément sur tout le fichier
 static double lut_cov2(const uint8_t *w, uint64_t nb, uint64_t shift, uint8_t lut[16]) {
-    uint64_t n = (nb - shift) / 2; if (n > 524288) n = 524288; if (n < 4096) return 0.0;
+    uint64_t n = (nb - shift) / 2; if (n < 4096) return 0.0;
+    uint64_t step = (n > 524288) ? (n / 524288) : 1;
     uint32_t cnt[256] = {0};
-    for (uint64_t i = 0; i < n; i++) { uint16_t v; memcpy(&v, w + shift + 2*i, 2); cnt[(v >> 7) & 0xFF]++; }
+    for (uint64_t i = 0; i < n; i += step) { uint16_t v; memcpy(&v, w + shift + 2*i, 2); cnt[(v >> 7) & 0xFF]++; }
     uint64_t tot = 0; for (int s = 0; s < 256; s++) tot += cnt[s];
     uint64_t cov = 0;
     for (int k = 0; k < 15; k++) { int b = 0; for (int s = 1; s < 256; s++) if (cnt[s] > cnt[b]) b = s; lut[k] = (uint8_t)b; cov += cnt[b]; cnt[b] = 0; }

@@ -1,0 +1,190 @@
+/* xvm_cli.c — CLI for the XENO Virtual Tensor Machine (XVM).
+ *
+ * Commands:
+ *   xvm index <weights_bf16.bin> <weights.xvmi> [--mmap]
+ *   xvm run <weights_bf16.bin> [--mmap] [--layers L] [--mode exact|fast] [--act silu|gelu|mish|softplus|sigmoid|normcdf] [--prune EPS] [--index weights.xvmi]
+ *   xvm bench-act [--iters N]
+ */
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include "xvm.h"
+
+#include <inttypes.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern void xl_xvm_act_exact(float *restrict out, float *restrict x, int32_t kind);
+extern void xl_xvm_act_spear_fast(float *restrict out, float *restrict x, int32_t kind);
+
+static int parse_act(const char *s) {
+    if (!strcmp(s, "silu")) return XVM_ACT_SILU;
+    if (!strcmp(s, "gelu")) return XVM_ACT_GELU;
+    if (!strcmp(s, "mish")) return XVM_ACT_MISH;
+    if (!strcmp(s, "softplus")) return XVM_ACT_SOFTPLUS;
+    if (!strcmp(s, "sigmoid")) return XVM_ACT_SIGMOID;
+    if (!strcmp(s, "normcdf")) return XVM_ACT_NORMCDF;
+    return -1;
+}
+
+static void init_input_vec(float *x, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        x[i] = 0.03125f * (float)((int)(i % 33) - 16);
+    }
+}
+
+static int cmd_index(int argc, char **argv) {
+    if (argc < 4) {
+        fprintf(stderr, "usage: %s index <weights.bin> <out.xvmi> [--mmap]\n", argv[0]);
+        return 2;
+    }
+    int use_mmap = 0;
+    for (int i = 4; i < argc; ++i) {
+        if (!strcmp(argv[i], "--mmap")) use_mmap = 1;
+    }
+    if (xvm_write_index(argv[2], argv[3], use_mmap) != 0) {
+        fprintf(stderr, "xvm index failed on %s -> %s\n", argv[2], argv[3]);
+        return 1;
+    }
+    printf("XVM_INDEX wrote=%s mmap=%d\n", argv[3], use_mmap);
+    return 0;
+}
+
+static int cmd_run(int argc, char **argv) {
+    if (argc < 3) {
+        fprintf(stderr, "usage: %s run <weights.bin> [--mmap] [--layers L] [--mode exact|fast] [--act silu|gelu|mish|...] [--prune EPS] [--index file.xvmi]\n", argv[0]);
+        return 2;
+    }
+    const char *weights = argv[2];
+    const char *xvmi = NULL;
+    int use_mmap = 0;
+    int layers = 8;
+    XvmMathMode mode = XVM_MODE_EXACT;
+    int act_kind = XVM_ACT_SILU;
+    float prune_eps = 0.0f;
+
+    for (int i = 3; i < argc; ++i) {
+        if (!strcmp(argv[i], "--mmap")) use_mmap = 1;
+        else if (!strcmp(argv[i], "--stdio")) use_mmap = 0;
+        else if (!strcmp(argv[i], "--layers") && i + 1 < argc) layers = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--mode") && i + 1 < argc) {
+            const char *m = argv[++i];
+            if (!strcmp(m, "fast")) mode = XVM_MODE_SPEAR_FAST;
+            else if (!strcmp(m, "exact")) mode = XVM_MODE_EXACT;
+            else { fprintf(stderr, "unknown mode: %s\n", m); return 2; }
+        } else if (!strcmp(argv[i], "--act") && i + 1 < argc) {
+            act_kind = parse_act(argv[++i]);
+            if (act_kind < 0) { fprintf(stderr, "unknown act\n"); return 2; }
+        } else if (!strcmp(argv[i], "--prune") && i + 1 < argc) {
+            prune_eps = (float)atof(argv[++i]);
+        } else if (!strcmp(argv[i], "--index") && i + 1 < argc) {
+            xvmi = argv[++i];
+        } else {
+            fprintf(stderr, "unknown arg: %s\n", argv[i]);
+            return 2;
+        }
+    }
+
+    XvmBank bank;
+    if (xvm_bank_open(&bank, weights, use_mmap, xvmi) != 0) {
+        fprintf(stderr, "xvm failed to open %s\n", weights);
+        return 1;
+    }
+
+    XvmProgram *prog = (XvmProgram *)malloc(sizeof *prog);
+    XvmState *st = (XvmState *)malloc(sizeof *st);
+    if (!prog || !st) { free(prog); free(st); xvm_bank_close(&bank); return 1; }
+
+    if (xvm_build_mlp_program(prog, bank.n_tiles, layers, mode, prune_eps, act_kind) != 0) {
+        fprintf(stderr, "xvm program build failed\n");
+        free(prog); free(st); xvm_bank_close(&bank);
+        return 1;
+    }
+
+    float x[XVM_COLS];
+    init_input_vec(x, XVM_COLS);
+    if (xvm_exec(st, prog, &bank, x) != 0) {
+        fprintf(stderr, "xvm exec failed (rc=%d)\n", st->rc);
+        free(prog); free(st); xvm_bank_close(&bank);
+        return 1;
+    }
+
+    printf("XVM io=%s mode=%s virtual_bytes=%" PRIu64 " tiles=%zu layers=%d touched=%" PRIu64 " skipped=%" PRIu64 " top1=%zu checksum=%.6f out_hash=%016" PRIx64 " ms=%.3f\n",
+           use_mmap ? "mmap" : "stdio",
+           mode == XVM_MODE_SPEAR_FAST ? "spear_fast" : "xl_exact",
+           (uint64_t)bank.total_bytes,
+           bank.n_tiles,
+           layers,
+           (uint64_t)st->tiles_touched,
+           (uint64_t)st->tiles_skipped,
+           st->top1_idx,
+           st->checksum,
+           (uint64_t)st->out_hash,
+           st->elapsed_ms);
+
+    free(prog);
+    free(st);
+    xvm_bank_close(&bank);
+    return 0;
+}
+
+#ifdef _WIN32
+#include <windows.h>
+static double cli_now_ms(void) {
+    LARGE_INTEGER f, c;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart * 1000.0 / (double)f.QuadPart;
+}
+#else
+#include <time.h>
+static double cli_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1.0e6;
+}
+#endif
+
+static int cmd_bench_act(int argc, char **argv) {
+    int iters = 20000;
+    for (int i = 2; i < argc; ++i) {
+        if (!strcmp(argv[i], "--iters") && i + 1 < argc) iters = atoi(argv[++i]);
+    }
+    float x[XVM_COLS], y[XVM_COLS];
+    init_input_vec(x, XVM_COLS);
+    const char *names[6] = {"silu", "gelu", "mish", "softplus", "sigmoid", "normcdf"};
+    for (int k = 0; k < 6; ++k) {
+        volatile float sink = 0.0f;
+        for (int w = 0; w < 200; ++w) xl_xvm_act_exact(y, x, k);
+        double t0 = cli_now_ms();
+        for (int i = 0; i < iters; ++i) {
+            xl_xvm_act_exact(y, x, k);
+            sink += y[i & (XVM_COLS - 1)];
+        }
+        double t_ex = cli_now_ms() - t0;
+        for (int w = 0; w < 200; ++w) xl_xvm_act_spear_fast(y, x, k);
+        double t1 = cli_now_ms();
+        for (int i = 0; i < iters; ++i) {
+            xl_xvm_act_spear_fast(y, x, k);
+            sink += y[i & (XVM_COLS - 1)];
+        }
+        double t_sp = cli_now_ms() - t1;
+        printf("ACT %-8s iters=%d xl_exact=%.3fms spear_fast=%.3fms speedup=%.2fx sink=%.1f\n",
+               names[k], iters, t_ex, t_sp, t_sp > 0.0 ? t_ex / t_sp : 0.0, (double)sink);
+    }
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        fprintf(stderr, "usage: %s <index|run|bench-act> ...\n", argv[0]);
+        return 2;
+    }
+    if (!strcmp(argv[1], "index")) return cmd_index(argc, argv);
+    if (!strcmp(argv[1], "run")) return cmd_run(argc, argv);
+    if (!strcmp(argv[1], "bench-act")) return cmd_bench_act(argc, argv);
+    fprintf(stderr, "unknown command: %s\n", argv[1]);
+    return 2;
+}

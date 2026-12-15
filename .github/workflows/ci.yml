@@ -22,6 +22,8 @@ jobs:
         run: bash tests/osfs_lazy_test.sh
       - name: XL (xeno-lang) kernel inside XENO-OS (eager + lazy stdio + lazy PROT_NONE mmap)
         run: bash tests/osfs_xl_test.sh
+      - name: XVM (XENO Virtual Tensor Machine + SPEAR fast-slots + bound pruning)
+        run: bash tests/osfs_vm_test.sh
 
   windows:
     runs-on: windows-latest
