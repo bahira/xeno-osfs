@@ -6,7 +6,7 @@
 
 [![XENO-OS CI](https://github.com/bahira/xeno-osfs/actions/workflows/ci.yml/badge.svg)](https://github.com/bahira/xeno-osfs/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20LD__PRELOAD%20%7C%20Windows%20IAT-58a6ff)](#architecture)
-[![VFS Suites](https://img.shields.io/badge/Verified-17%2F17%20v2%20%2B%2025%2F25%20Lazy%20%2B%20XL-3fb950)](#verified-results)
+[![VFS Suites](https://img.shields.io/badge/Verified-17%2F17%20v2%20%2B%2025%2F25%20Lazy%20%2B%20XL%20%2B%20XVM-3fb950)](#verified-results)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Ko-fi](https://img.shields.io/badge/Support-Ko--fi-ff5e5b?logo=ko-fi&logoColor=white)](https://ko-fi.com/bahira)
 
