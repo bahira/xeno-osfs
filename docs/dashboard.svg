@@ -36,16 +36,16 @@
   <rect x="488" y="88" width="214" height="86" rx="10" fill="#161b22" stroke="#30363d"/>
   <text x="504" y="112" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e">XVMI CAUCHY-SCHWARZ</text>
   <text x="504" y="144" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="26" font-weight="700" fill="#3fb950">96/192 skip</text>
-  <text x="504" y="162" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e">ACT 9.35x-45.95x · 0.000 drift</text>
+  <text x="504" y="162" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e">ACT 3.28x-43.53x · 0.000 drift</text>
 
   <rect x="714" y="88" width="210" height="86" rx="10" fill="#161b22" stroke="#30363d"/>
-  <text x="730" y="112" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e">XVM TRAIN (FROZEN .XENO)</text>
+  <text x="730" y="112" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e">XVM + TINY_LM TRAIN</text>
   <text x="730" y="144" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="26" font-weight="700" fill="#a371f7">100.0% Acc</text>
-  <text x="730" y="162" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e">Spiral 1.24x Linux / 1.93-2.31x Win</text>
+  <text x="730" y="162" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e">Spiral 2.95x · tiny_lm 1.41x Win</text>
 
   <!-- Main panel -->
   <rect x="36" y="192" width="888" height="222" rx="10" fill="#161b22" stroke="#30363d"/>
-  <text x="56" y="220" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="14" font-weight="600" fill="#e6edf3">Measured GitHub Actions CI Highlights (#49652496530 / #49653622799 - Linux &amp; Windows)</text>
+  <text x="56" y="220" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="14" font-weight="600" fill="#e6edf3">Measured GitHub Actions CI Highlights (#49662641739 @ 57f3366 - Linux &amp; Windows)</text>
 
   <text x="56" y="256" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#e6edf3">XL in XENO-OS (8 MiB XNF2)</text>
   <rect x="290" y="244" width="460" height="14" rx="4" fill="url(#g-green)"/>
@@ -61,11 +61,11 @@
 
   <text x="56" y="364" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#e6edf3">XVMI Exact Pruning + ACT</text>
   <rect x="290" y="352" width="380" height="14" rx="4" fill="url(#g-purple)"/>
-  <text x="684" y="364" font-family="Consolas, monospace" font-size="12" fill="#a371f7">96/192 tiles skipped · 9.35-45.95x</text>
+  <text x="684" y="364" font-family="Consolas, monospace" font-size="12" fill="#a371f7">96/192 tiles skipped · 3.28-43.53x</text>
 
-  <text x="56" y="400" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#e6edf3">xvm train (Spiral &amp; Poly)</text>
+  <text x="56" y="400" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" fill="#e6edf3">xvm train (Spiral &amp; tiny_lm)</text>
   <rect x="290" y="388" width="420" height="14" rx="4" fill="url(#g-purple)"/>
-  <text x="724" y="400" font-family="Consolas, monospace" font-size="12" fill="#e6edf3">100.0% Spiral · SPEAR fast-slot</text>
+  <text x="724" y="400" font-family="Consolas, monospace" font-size="12" fill="#e6edf3">100.0% · loss 2.7734-&gt;0.0003</text>
 
   <text x="56" y="444" fill="#8b949e" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="11">Honest limits: libc/Win32 IAT compatibility shim (static syscall binaries bypass) · Linux lazy FIFO caps resident memfd without root; Windows uses lazy ReadFile + full CreateFileMapping materialization.</text>
   <text x="36" y="496" fill="#6e7681" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="11">github.com/bahira/xeno-osfs · Canonical Core: github.com/bahira/xeno · MIT License</text>

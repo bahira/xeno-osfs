@@ -8,7 +8,7 @@
 - **Cauchy-Schwarz Bound Tile-Skip (`--index` + `--prune`):** Reads a tiny `4 B / 512 KiB tile` max-row-$L_2$ sidecar (`XVMI`) and skips cold tiles before touching virtual pages (`0` page faults, `0` decompressions, `0` drift on pruned zero blocks).
 - **Dual SPEAR Compute Modes:** Switch per-run between `xl_exact` (branchless AVX2/NEON-vectorizable `xl_exp_fast` / `xl_erf_fast` / `xl_log_fast` / `xl_mish` / `xl_swiglu`) and `spear_fast` (transcendental-free algebraic closed forms from `spear-kernels`).
 - **Corruption Traps:** Any malformed `.xeno` exception index fails noisily (`SIGBUS` / `EIO`), never silent zeros.
-- **Ultra-Fast Tiny-Dataset Training (`xvm train`):** Evaluates frozen out-of-core `.xeno` BF16 backbones via `XENO-OS` lazy `mmap` and trains a 2-layer XL+SPEAR adapter head (`spiral` & `poly` datasets) with AdamW across `libm_silu`, `xl_exact`, `spear_fast` (0-transcendental algebraic forward & backward), and `spear_swish`.
+- **Ultra-Fast Tiny-Dataset Training (`xvm train`):** Evaluates frozen out-of-core `.xeno` BF16 backbones via `XENO-OS` lazy `mmap` and trains a 2-layer XL+SPEAR adapter head (`spiral`, `poly`, and 16-class character-level `tiny_lm` with softmax cross-entropy, reaching `100.0%` accuracy and `loss 2.7734 -> 0.0003` over deleted `36 MiB` `.xeno` weights inside a `2 MiB` window) across `libm_silu`, `xl_exact`, `spear_fast`, and `spear_swish`.
 
 ## Build & Reproduce
 
