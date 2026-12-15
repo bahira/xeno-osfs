@@ -63,6 +63,7 @@ EOF
 RAW_MMAP=$("$XVM" run "$TD/vm_weights.bin" --mmap --layers 16 --mode exact)
 RAW_PRUNE=$("$XVM" run "$TD/vm_weights.bin" --mmap --layers 16 --mode exact --prune 1e-6 --index "$TD/vm_weights.xvmi")
 RAW_FAST=$("$XVM" run "$TD/vm_weights.bin" --mmap --layers 16 --mode fast)
+RAW_TRAIN_SPIRAL=$("$XVM" train --weights "$TD/vm_weights.bin" --mmap --dataset spiral --epochs 600 --lr 0.015)
 
 echo "  raw exact : $RAW_MMAP"
 echo "  raw prune : $RAW_PRUNE"
@@ -79,18 +80,28 @@ XENO_STDIO=$(LD_PRELOAD="$XP" "$XVM" run "$TD/vm_weights.bin" --stdio --layers 1
 XENO_MMAP=$(LD_PRELOAD="$XP" "$XVM" run "$TD/vm_weights.bin" --mmap --layers 16 --mode exact)
 XENO_PRUNE=$(LD_PRELOAD="$XP" "$XVM" run "$TD/vm_weights.bin" --mmap --layers 16 --mode exact --prune 1e-6 --index "$TD/vm_weights.xvmi")
 XENO_FAST=$(LD_PRELOAD="$XP" "$XVM" run "$TD/vm_weights.bin" --mmap --layers 16 --mode fast)
+XENO_TRAIN_SPIRAL=$(LD_PRELOAD="$XP" "$XVM" train --weights "$TD/vm_weights.bin" --mmap --dataset spiral --epochs 600 --lr 0.015)
+XENO_TRAIN_POLY=$(LD_PRELOAD="$XP" "$XVM" train --weights "$TD/vm_weights.bin" --mmap --dataset poly --epochs 600 --lr 0.015)
 
 echo "  xeno stdio: $XENO_STDIO"
 echo "  xeno mmap : $XENO_MMAP"
 echo "  xeno prune: $XENO_PRUNE"
 echo "  xeno fast : $XENO_FAST"
+echo "== XVM tiny-dataset training over compressed 2 MiB XENO-OS frozen backbone =="
+echo "$XENO_TRAIN_SPIRAL"
+echo "$XENO_TRAIN_POLY"
 
 norm_fields() { echo "$1" | sed -E 's/io=[^ ]+ //; s/ ms=[^ ]+$//'; }
+norm_train() { echo "$1" | sed -E 's/ ms=[^ ]+ speedup=[^ ]+ / /g'; }
 chk_hash() { echo "$1" | sed -n 's/.*\(top1=[^ ]* checksum=[^ ]* out_hash=[^ ]*\).*/\1/p'; }
 [ "$(norm_fields "$RAW_MMAP")" = "$(norm_fields "$XENO_STDIO")" ] || { echo "MISMATCH exact stdio"; exit 1; }
 [ "$(norm_fields "$RAW_MMAP")" = "$(norm_fields "$XENO_MMAP")" ]  || { echo "MISMATCH exact mmap"; exit 1; }
 [ "$(norm_fields "$RAW_FAST")" = "$(norm_fields "$XENO_FAST")" ]  || { echo "MISMATCH spear_fast mmap"; exit 1; }
 [ "$(chk_hash "$RAW_MMAP")" != "$(chk_hash "$RAW_FAST")" ] || { echo "EXPECTED fast != exact on active dense layers"; exit 1; }
+[ "$(norm_train "$RAW_TRAIN_SPIRAL")" = "$(norm_train "$XENO_TRAIN_SPIRAL")" ] || { echo "MISMATCH train weights/loss raw vs XENO-OS"; exit 1; }
+echo "$XENO_TRAIN_SPIRAL" | grep -q 'lossN=0\.00' || { echo "EXPECTED spiral convergence lossN=0.00*"; exit 1; }
+echo "$XENO_TRAIN_SPIRAL" | grep -q 'acc=100\.0%' || { echo "EXPECTED spiral 100% accuracy"; exit 1; }
+echo "$XENO_TRAIN_POLY" | grep -q 'lossN=0\.00' || { echo "EXPECTED poly convergence lossN=0.00*"; exit 1; }
 
 # Verify bound pruning skips cold tiles while preserving exact checksum & out_hash
 [ "$(chk_hash "$RAW_MMAP")" = "$(chk_hash "$XENO_PRUNE")" ] || { echo "PRUNE DRIFT!"; exit 1; }

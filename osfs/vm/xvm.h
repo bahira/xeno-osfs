@@ -92,8 +92,22 @@ int xvm_prog_emit(XvmProgram *p, XvmInsn insn);
 int xvm_build_mlp_program(XvmProgram *p, size_t n_tiles, int layers,
                           XvmMathMode mode, float prune_eps, int act_kind);
 
+typedef struct {
+    char mode_name[24];
+    float loss0;
+    float lossN;
+    float acc_pct;
+    double elapsed_ms;
+    double speedup_vs_libm;
+    uint64_t weights_hash;
+} XvmTrainRow;
+
 int xvm_exec(XvmState *st, const XvmProgram *prog, XvmBank *bank,
              const float *init_vec);
+
+int xvm_run_train(const char *weights_path, int use_mmap,
+                  const char *dataset_name, int epochs, float lr,
+                  int which_mode, XvmTrainRow *rows, int *n_rows);
 
 #ifdef __cplusplus
 }

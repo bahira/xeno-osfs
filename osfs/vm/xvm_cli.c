@@ -185,6 +185,42 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "index")) return cmd_index(argc, argv);
     if (!strcmp(argv[1], "run")) return cmd_run(argc, argv);
     if (!strcmp(argv[1], "bench-act")) return cmd_bench_act(argc, argv);
+    if (!strcmp(argv[1], "train")) {
+        const char *weights = NULL;
+        const char *ds = "spiral";
+        int use_mmap = 0;
+        int epochs = 600;
+        float lr = 0.01f;
+        int mode = -99;
+        for (int i = 2; i < argc; ++i) {
+            if (!strcmp(argv[i], "--weights") && i + 1 < argc) weights = argv[++i];
+            else if (!strcmp(argv[i], "--mmap")) use_mmap = 1;
+            else if (!strcmp(argv[i], "--dataset") && i + 1 < argc) ds = argv[++i];
+            else if (!strcmp(argv[i], "--epochs") && i + 1 < argc) epochs = atoi(argv[++i]);
+            else if (!strcmp(argv[i], "--lr") && i + 1 < argc) lr = (float)atof(argv[++i]);
+            else if (!strcmp(argv[i], "--mode") && i + 1 < argc) {
+                const char *m = argv[++i];
+                if (!strcmp(m, "libm")) mode = -1;
+                else if (!strcmp(m, "exact")) mode = 0;
+                else if (!strcmp(m, "fast")) mode = 1;
+                else if (!strcmp(m, "swish")) mode = 2;
+                else mode = -99;
+            }
+        }
+        XvmTrainRow rows[4];
+        int nr = 0;
+        if (xvm_run_train(weights, use_mmap, ds, epochs, lr, mode, rows, &nr) != 0) {
+            fprintf(stderr, "xvm train failed\n");
+            return 1;
+        }
+        for (int r = 0; r < nr; ++r) {
+            printf("TRAIN dataset=%s mode=%-11s epochs=%d loss0=%.4f lossN=%.4f acc=%.1f%% ms=%.3f speedup=%.2fx w_hash=%016" PRIx64 "\n",
+                   ds, rows[r].mode_name, epochs,
+                   (double)rows[r].loss0, (double)rows[r].lossN, (double)rows[r].acc_pct,
+                   rows[r].elapsed_ms, rows[r].speedup_vs_libm, (uint64_t)rows[r].weights_hash);
+        }
+        return 0;
+    }
     fprintf(stderr, "unknown command: %s\n", argv[1]);
     return 2;
 }

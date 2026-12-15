@@ -131,3 +131,66 @@ fn xvm_softmax_argmax(probs: f32[XVM_COLS], logits: f32[XVM_COLS]) -> usize {
   for i in 0..XVM_COLS { probs[i] *= inv }
   return best
 }
+
+// ---- Tiny-dataset hyper-fast training kernels (forward + algebraic VJP + AdamW) ----
+const XVM_TR_H: usize = 64
+const XVM_TR_W: usize = 2048  // 32 * 64
+
+@export
+fn xvm_tr_fwd_act(h: f32[XVM_TR_H], z: f32[XVM_TR_H], mode: i32) -> void {
+  if mode == 0 {
+    for i in 0..XVM_TR_H { h[i] = silu_fast(z[i]) }
+  } else if mode == 1 {
+    for i in 0..XVM_TR_H { h[i] = spear_fast_silu(z[i]) }
+  } else if mode == 2 {
+    for i in 0..XVM_TR_H { h[i] = z[i] * spear_fast_sigmoid(z[i]) }
+  } else {
+    for i in 0..XVM_TR_H { h[i] = spear_fast_sigmoid(z[i]) }
+  }
+}
+
+@export
+fn xvm_tr_bwd_act(dz: f32[XVM_TR_H], dh: f32[XVM_TR_H], z: f32[XVM_TR_H], mode: i32) -> void {
+  if mode == 0 {
+    for i in 0..XVM_TR_H {
+      let x: f32 = z[i]
+      let s: f32 = sigmoid_fast(x)
+      dz[i] = dh[i] * (s + x * s * (1.0 - s))
+    }
+  } else if mode == 1 {
+    for i in 0..XVM_TR_H {
+      dz[i] = (z[i] > 0.0) ? (dh[i] * 1.016356) : 0.0
+    }
+  } else if mode == 2 {
+    for i in 0..XVM_TR_H {
+      let x: f32 = z[i]
+      let d: f32 = 1.369594 + fabs(x)
+      let s: f32 = 0.619014 * x / d + 0.5
+      let ds: f32 = 0.619014 * 1.369594 / (d * d)
+      dz[i] = dh[i] * (s + x * ds)
+    }
+  } else {
+    for i in 0..XVM_TR_H {
+      let d: f32 = 1.369594 + fabs(z[i])
+      dz[i] = dh[i] * (0.619014 * 1.369594 / (d * d))
+    }
+  }
+}
+
+@export
+fn xvm_tr_adamw(p: f32[XVM_TR_W], g: f32[XVM_TR_W], m: f32[XVM_TR_W], v: f32[XVM_TR_W],
+                lr: f32, bc1: f32, bc2: f32, wd: f32, n: usize) -> void {
+  let eps: f32 = 1e-8
+  let b1: f32 = 0.9
+  let b2: f32 = 0.999
+  for i in 0..n {
+    let gi: f32 = g[i]
+    let mi: f32 = b1 * m[i] + (1.0 - b1) * gi
+    let vi: f32 = b2 * v[i] + (1.0 - b2) * gi * gi
+    m[i] = mi
+    v[i] = vi
+    let mh: f32 = mi / bc1
+    let vh: f32 = vi / bc2
+    p[i] = p[i] * (1.0 - lr * wd) - lr * mh / (sqrt(vh) + eps)
+  }
+}

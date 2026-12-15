@@ -29,6 +29,10 @@ extern void xl_xvm_swiglu_exact(float *restrict out, float *restrict g, float *r
 extern void xl_xvm_swiglu_fast(float *restrict out, float *restrict g, float *restrict u);
 extern void xl_xvm_add_vec(float *restrict out, float *restrict a, float *restrict b);
 extern size_t xl_xvm_softmax_argmax(float *restrict probs, float *restrict logits);
+extern void xl_xvm_tr_fwd_act(float *restrict h, float *restrict z, int32_t mode);
+extern void xl_xvm_tr_bwd_act(float *restrict dz, float *restrict dh, float *restrict z, int32_t mode);
+extern void xl_xvm_tr_adamw(float *restrict p, float *restrict g, float *restrict m, float *restrict v,
+                            float lr, float bc1, float bc2, float wd, size_t n);
 
 #define XVMI_MAGIC "XVMI"
 
@@ -328,5 +332,226 @@ int xvm_exec(XvmState *st, const XvmProgram *prog, XvmBank *bank, const float *i
     }
 
     st->elapsed_ms = now_ms() - t0;
+    return 0;
+}
+
+#define XVM_TR_B 64u
+#define XVM_TR_D 32u
+#define XVM_TR_H 64u
+#define XVM_TR_W1 (XVM_TR_D * XVM_TR_H)
+
+static void tr_make_dataset(const char *dataset_name, float X[XVM_TR_B][XVM_TR_D], float Y[XVM_TR_B]) {
+    int is_poly = (!strcmp(dataset_name, "poly"));
+    uint32_t s = is_poly ? 9911u : 7733u;
+    for (size_t i = 0; i < XVM_TR_B; ++i) {
+        if (!is_poly) {
+            /* 2D non-linear two-arm spiral embedded in D=32 features */
+            int cls = (int)(i & 1u);
+            float t = (float)(i / 2u) / (float)(XVM_TR_B / 2u);
+            float r = 0.25f + 0.75f * t;
+            float th = 4.2f * t + (cls ? 3.14159265f : 0.0f);
+            float x0 = r * cosf(th);
+            float x1 = r * sinf(th);
+            X[i][0] = x0;
+            X[i][1] = x1;
+            X[i][2] = x0 * x0 - x1 * x1;
+            X[i][3] = x0 * x1;
+            for (size_t d = 4; d < XVM_TR_D; ++d) {
+                s = s * 1664525u + 1013904223u;
+                X[i][d] = 0.05f * (((float)((s >> 16) & 0xFFu) / 128.0f) - 1.0f);
+            }
+            Y[i] = cls ? 1.0f : -1.0f;
+        } else {
+            /* Non-linear regression y = sin(x0) + 0.5*x1^2 - 0.3*x2*x3 */
+            float coords[4];
+            for (int c = 0; c < 4; ++c) {
+                s = s * 1664525u + 1013904223u;
+                coords[c] = ((float)((s >> 16) & 0xFFu) / 128.0f) - 1.0f;
+            }
+            for (size_t d = 0; d < XVM_TR_D; ++d) {
+                if (d < 4) X[i][d] = coords[d];
+                else {
+                    s = s * 1664525u + 1013904223u;
+                    X[i][d] = 0.05f * (((float)((s >> 16) & 0xFFu) / 128.0f) - 1.0f);
+                }
+            }
+            Y[i] = sinf(coords[0]) + 0.5f * coords[1] * coords[1] - 0.3f * coords[2] * coords[3];
+        }
+    }
+}
+
+static void tr_init_params(float *w1, float *b1, float *w2, float *b2) {
+    uint32_t s = 13579u;
+    for (size_t i = 0; i < XVM_TR_W1; ++i) {
+        s = s * 1664525u + 1013904223u;
+        w1[i] = 0.12f * (((float)((s >> 16) & 0xFFFFu) / 32768.0f) - 1.0f);
+    }
+    for (size_t i = 0; i < XVM_TR_H; ++i) {
+        s = s * 1664525u + 1013904223u;
+        b1[i] = 0.0f;
+        w2[i] = 0.10f * (((float)((s >> 16) & 0xFFFFu) / 32768.0f) - 1.0f);
+    }
+    *b2 = 0.0f;
+}
+
+static void tr_libm_fwd_act(float *h, const float *z) {
+    for (size_t i = 0; i < XVM_TR_H; ++i) {
+        h[i] = z[i] / (1.0f + expf(-z[i]));
+    }
+}
+
+static void tr_libm_bwd_act(float *dz, const float *dh, const float *z) {
+    for (size_t i = 0; i < XVM_TR_H; ++i) {
+        float x = z[i];
+        float s = 1.0f / (1.0f + expf(-x));
+        dz[i] = dh[i] * (s + x * s * (1.0f - s));
+    }
+}
+
+static void tr_libm_adamw(float *p, const float *g, float *m, float *v,
+                          float lr, float bc1, float bc2, float wd, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        float gi = g[i];
+        float mi = 0.9f * m[i] + 0.1f * gi;
+        float vi = 0.999f * v[i] + 0.001f * gi * gi;
+        m[i] = mi;
+        v[i] = vi;
+        float mh = mi / bc1;
+        float vh = vi / bc2;
+        p[i] = p[i] * (1.0f - lr * wd) - lr * mh / (sqrtf(vh) + 1e-8f);
+    }
+}
+
+static void tr_one_mode(int mode_id, const char *mode_label, const char *dataset_name,
+                        const float X[XVM_TR_B][XVM_TR_D], const float Y[XVM_TR_B],
+                        int epochs, float lr, double ref_ms, XvmTrainRow *row) {
+    float w1[XVM_TR_W1], g1[XVM_TR_W1], m1[XVM_TR_W1], v1[XVM_TR_W1];
+    float b1[XVM_TR_H], gb1[XVM_TR_H], mb1[XVM_TR_H], vb1[XVM_TR_H];
+    float w2[XVM_TR_H], g2[XVM_TR_H], m2[XVM_TR_H], v2[XVM_TR_H];
+    float b2 = 0.0f, gb2 = 0.0f, mb2 = 0.0f, vb2 = 0.0f;
+
+    memset(m1, 0, sizeof m1); memset(v1, 0, sizeof v1);
+    memset(mb1, 0, sizeof mb1); memset(vb1, 0, sizeof vb1);
+    memset(m2, 0, sizeof m2); memset(v2, 0, sizeof v2);
+    tr_init_params(w1, b1, w2, &b2);
+
+    float loss0 = 0.0f, lossN = 0.0f, last_acc = 0.0f;
+    float bc1_p = 1.0f, bc2_p = 1.0f;
+    float invB = 1.0f / (float)XVM_TR_B;
+    double t0 = now_ms();
+
+    for (int ep = 0; ep < epochs; ++ep) {
+        memset(g1, 0, sizeof g1);
+        memset(gb1, 0, sizeof gb1);
+        memset(g2, 0, sizeof g2);
+        gb2 = 0.0f;
+        float ep_loss = 0.0f;
+        int ok_cnt = 0;
+
+        for (size_t bi = 0; bi < XVM_TR_B; ++bi) {
+            const float *xi = X[bi];
+            float z[XVM_TR_H], h[XVM_TR_H], dh[XVM_TR_H], dz[XVM_TR_H];
+            for (size_t j = 0; j < XVM_TR_H; ++j) {
+                float acc = b1[j];
+                for (size_t d = 0; d < XVM_TR_D; ++d) acc += xi[d] * w1[d * XVM_TR_H + j];
+                z[j] = acc;
+            }
+            if (mode_id < 0) tr_libm_fwd_act(h, z);
+            else xl_xvm_tr_fwd_act(h, z, mode_id);
+
+            float pred = b2;
+            for (size_t j = 0; j < XVM_TR_H; ++j) pred += h[j] * w2[j];
+
+            float err = pred - Y[bi];
+            ep_loss += err * err * invB;
+            if ((pred >= 0.0f && Y[bi] > 0.0f) || (pred < 0.0f && Y[bi] < 0.0f)) ok_cnt++;
+
+            float dpred = 2.0f * err * invB;
+            gb2 += dpred;
+            for (size_t j = 0; j < XVM_TR_H; ++j) {
+                g2[j] += dpred * h[j];
+                dh[j] = dpred * w2[j];
+            }
+            if (mode_id < 0) tr_libm_bwd_act(dz, dh, z);
+            else xl_xvm_tr_bwd_act(dz, dh, z, mode_id);
+
+            for (size_t j = 0; j < XVM_TR_H; ++j) gb1[j] += dz[j];
+            for (size_t d = 0; d < XVM_TR_D; ++d) {
+                float xd = xi[d];
+                float *gd = g1 + d * XVM_TR_H;
+                for (size_t j = 0; j < XVM_TR_H; ++j) gd[j] += xd * dz[j];
+            }
+        }
+
+        bc1_p *= 0.9f; bc2_p *= 0.999f;
+        float bc1 = 1.0f - bc1_p;
+        float bc2 = 1.0f - bc2_p;
+        if (mode_id < 0) {
+            tr_libm_adamw(w1, g1, m1, v1, lr, bc1, bc2, 1e-4f, XVM_TR_W1);
+            tr_libm_adamw(b1, gb1, mb1, vb1, lr, bc1, bc2, 0.0f, XVM_TR_H);
+            tr_libm_adamw(w2, g2, m2, v2, lr, bc1, bc2, 1e-4f, XVM_TR_H);
+            tr_libm_adamw(&b2, &gb2, &mb2, &vb2, lr, bc1, bc2, 0.0f, 1u);
+        } else {
+            xl_xvm_tr_adamw(w1, g1, m1, v1, lr, bc1, bc2, 1e-4f, XVM_TR_W1);
+            xl_xvm_tr_adamw(b1, gb1, mb1, vb1, lr, bc1, bc2, 0.0f, XVM_TR_H);
+            xl_xvm_tr_adamw(w2, g2, m2, v2, lr, bc1, bc2, 1e-4f, XVM_TR_H);
+            xl_xvm_tr_adamw(&b2, &gb2, &mb2, &vb2, lr, bc1, bc2, 0.0f, 1u);
+        }
+        if (ep == 0) loss0 = ep_loss;
+        lossN = ep_loss;
+        last_acc = 100.0f * (float)ok_cnt * invB;
+    }
+
+    double ms = now_ms() - t0;
+    uint64_t wh = 14695981039346656037ULL;
+    wh = fnv1a_bytes(w1, sizeof w1, wh);
+    wh = fnv1a_bytes(b1, sizeof b1, wh);
+    wh = fnv1a_bytes(w2, sizeof w2, wh);
+    wh = fnv1a_bytes(&b2, sizeof b2, wh);
+
+    memset(row, 0, sizeof *row);
+    snprintf(row->mode_name, sizeof row->mode_name, "%s", mode_label);
+    row->loss0 = loss0;
+    row->lossN = lossN;
+    row->acc_pct = (!strcmp(dataset_name, "spiral")) ? last_acc : 0.0f;
+    row->elapsed_ms = ms;
+    row->speedup_vs_libm = (ref_ms > 0.0 && ms > 0.0) ? (ref_ms / ms) : 1.0;
+    row->weights_hash = wh;
+}
+
+int xvm_run_train(const char *weights_path, int use_mmap,
+                  const char *dataset_name, int epochs, float lr,
+                  int which_mode, XvmTrainRow *rows, int *n_rows) {
+    float X[XVM_TR_B][XVM_TR_D];
+    float Y[XVM_TR_B];
+    tr_make_dataset(dataset_name, X, Y);
+
+    if (weights_path && weights_path[0]) {
+        XvmBank bank;
+        if (xvm_bank_open(&bank, weights_path, use_mmap, NULL) != 0) return -1;
+        /* Frozen out-of-core compressed BF16 backbone feature mixing via XENO-OS */
+        float xpad[XVM_COLS], proj[XVM_ROWS];
+        uint16_t *wt = bank_tile_ptr(&bank, 0);
+        if (!wt) { xvm_bank_close(&bank); return -1; }
+        for (size_t i = 0; i < XVM_TR_B; ++i) {
+            memset(xpad, 0, sizeof xpad);
+            memcpy(xpad, X[i], XVM_TR_D * sizeof(float));
+            (void)xl_xvm_bf16_tile_gemv(proj, wt, xpad);
+            for (size_t d = 0; d < XVM_TR_D; ++d) X[i][d] += 0.25f * proj[d];
+        }
+        xvm_bank_close(&bank);
+    }
+
+    const int ids[4] = {-1, 0, 1, 2};
+    const char *lbls[4] = {"libm_silu", "xl_exact", "spear_fast", "spear_swish"};
+    int count = 0;
+    double ref_ms = 0.0;
+    for (int k = 0; k < 4; ++k) {
+        if (which_mode >= -1 && ids[k] != which_mode) continue;
+        tr_one_mode(ids[k], lbls[k], dataset_name, X, Y, epochs, lr, ref_ms, &rows[count]);
+        if (ids[k] == -1) ref_ms = rows[count].elapsed_ms;
+        count++;
+    }
+    *n_rows = count;
     return 0;
 }

@@ -79,16 +79,20 @@ $rawStdio = (& .\_t\xl_xenos_host.exe _t\weights_bf16.bin | Select-Object -Last 
 $rawMmap  = (& .\_t\xl_xenos_host.exe _t\weights_bf16.bin --mmap | Select-Object -Last 1).Trim()
 $vmRawEx  = ((& .\_t\xvm.exe run _t\weights_bf16.bin --mmap --layers 8 --mode exact | Select-Object -Last 1) -replace ' ms=.*','')
 $vmRawSp  = ((& .\_t\xvm.exe run _t\weights_bf16.bin --mmap --layers 8 --mode fast | Select-Object -Last 1) -replace ' ms=.*','')
+$vmRawTr  = ((& .\_t\xvm.exe train --weights _t\weights_bf16.bin --mmap --dataset spiral --epochs 600 --lr 0.015) | ForEach-Object { $_ -replace ' ms=[^ ]+ speedup=[^ ]+','' }) -join "`n"
 & ..\..\bin\xenofs_pack.exe _t\weights_bf16.bin _t\weights_bf16.bin.xeno -v7 | Out-Null
 Remove-Item _t\weights_bf16.bin
 $xenoStdio = (& .\xenofs.exe .\_t\xl_xenos_host.exe _t\weights_bf16.bin | Select-Object -Last 1).Trim()
 $xenoMmap  = (& .\xenofs.exe .\_t\xl_xenos_host.exe _t\weights_bf16.bin --mmap | Select-Object -Last 1).Trim()
 $vmXenoEx  = ((& .\xenofs.exe .\_t\xvm.exe run _t\weights_bf16.bin --mmap --layers 8 --mode exact | Select-Object -Last 1) -replace ' ms=.*','')
 $vmXenoSp  = ((& .\xenofs.exe .\_t\xvm.exe run _t\weights_bf16.bin --mmap --layers 8 --mode fast | Select-Object -Last 1) -replace ' ms=.*','')
+$vmTrain   = (& .\xenofs.exe .\_t\xvm.exe train --weights _t\weights_bf16.bin --mmap --dataset spiral --epochs 600 --lr 0.015)
+$vmXenoTr  = ($vmTrain | ForEach-Object { $_ -replace ' ms=[^ ]+ speedup=[^ ]+','' }) -join "`n"
 "xl raw   : $rawStdio"
 "xl xenos : $xenoStdio"
 "xvm exact: $vmXenoEx"
 "xvm fast : $vmXenoSp"
+$vmTrain | ForEach-Object { $_ }
 if ($rawStdio -ne $xenoStdio -or $rawMmap -ne $xenoMmap) {
     Remove-Item _t -Recurse -Force
     throw "MISMATCH (XL in XENO-OS): raw=[$rawStdio | $rawMmap] xeno=[$xenoStdio | $xenoMmap]"
@@ -96,6 +100,10 @@ if ($rawStdio -ne $xenoStdio -or $rawMmap -ne $xenoMmap) {
 if ($vmRawEx -ne $vmXenoEx -or $vmRawSp -ne $vmXenoSp) {
     Remove-Item _t -Recurse -Force
     throw "MISMATCH (XVM in XENO-OS): raw=[$vmRawEx | $vmRawSp] xeno=[$vmXenoEx | $vmXenoSp]"
+}
+if ($vmRawTr -ne $vmXenoTr -or $vmXenoTr -notmatch 'spear_fast.*acc=100\.0%') {
+    Remove-Item _t -Recurse -Force
+    throw "MISMATCH (XVM train in XENO-OS)"
 }
 
 Remove-Item _t -Recurse -Force

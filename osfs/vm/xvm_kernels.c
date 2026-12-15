@@ -30,6 +30,9 @@ XL_EXPORT void xl_xvm_swiglu_exact(float *restrict out, float *restrict g, float
 XL_EXPORT void xl_xvm_swiglu_fast(float *restrict out, float *restrict g, float *restrict u);
 XL_EXPORT void xl_xvm_add_vec(float *restrict out, float *restrict a, float *restrict b);
 XL_EXPORT size_t xl_xvm_softmax_argmax(float *restrict probs, float *restrict logits);
+XL_EXPORT void xl_xvm_tr_fwd_act(float *restrict h, float *restrict z, int32_t mode);
+XL_EXPORT void xl_xvm_tr_bwd_act(float *restrict dz, float *restrict dh, float *restrict z, int32_t mode);
+XL_EXPORT void xl_xvm_tr_adamw(float *restrict p, float *restrict g, float *restrict m, float *restrict v, float lr, float bc1, float bc2, float wd, size_t n);
 
 static inline float xl_bf16_to_f32(uint16_t w) {
     return xl_from_bits_f32((((uint32_t)(w)) << 16));
@@ -380,5 +383,221 @@ XL_EXPORT size_t xl_xvm_softmax_argmax(float *restrict probs, float *restrict lo
         (probs)[i] *= inv;
     }
     return best;
+}
+
+XL_EXPORT void xl_xvm_tr_fwd_act(float *restrict h, float *restrict z, int32_t mode) {
+    if ((mode == 0)) {
+        const size_t _end_25 = (size_t)(64);
+        for (size_t i = (size_t)(0); i < _end_25; ++i) {
+            (h)[i] = xl_silu_fast((z)[i]);
+        }
+    } else {
+        if ((mode == 1)) {
+            const size_t _end_26 = (size_t)(64);
+            for (size_t i = (size_t)(0); i < _end_26; ++i) {
+                (h)[i] = xl_spear_fast_silu((z)[i]);
+            }
+        } else {
+            if ((mode == 2)) {
+                const size_t _end_27 = (size_t)(64);
+                for (size_t i = (size_t)(0); i < _end_27; ++i) {
+                    (h)[i] = ((z)[i] * xl_spear_fast_sigmoid((z)[i]));
+                }
+            } else {
+                const size_t _end_28 = (size_t)(64);
+                for (size_t i = (size_t)(0); i < _end_28; ++i) {
+                    (h)[i] = xl_spear_fast_sigmoid((z)[i]);
+                }
+            }
+        }
+    }
+}
+
+XL_EXPORT void xl_xvm_tr_bwd_act(float *restrict dz, float *restrict dh, float *restrict z, int32_t mode) {
+    if ((mode == 0)) {
+        const size_t _end_29 = (size_t)(64);
+        for (size_t i = (size_t)(0); i < _end_29; ++i) {
+            float x = (z)[i];
+            float s = xl_sigmoid_fast(x);
+            (dz)[i] = ((dh)[i] * (s + ((x * s) * (1.0f - s))));
+        }
+    } else {
+        if ((mode == 1)) {
+            const size_t _end_30 = (size_t)(64);
+            for (size_t i = (size_t)(0); i < _end_30; ++i) {
+                (dz)[i] = (((z)[i] > 0.0f) ? ((dh)[i] * 1.016356f) : 0.0f);
+            }
+        } else {
+            if ((mode == 2)) {
+                const size_t _end_31 = (size_t)(64);
+                #if defined(__AVX2__)
+                {
+                    size_t i = 0;
+                    const size_t _vn_8 = _end_31 & ~(size_t)7;
+                    const size_t _vns_4 = _end_31 & ~(size_t)31;
+                    for (; i < _vns_4; i += 32) {
+                        __m256 _vx_2 = _mm256_loadu_ps((z) + i);
+                        __m256 _vd = _mm256_add_ps(_mm256_set1_ps(1.369594f), _mm256_andnot_ps(_mm256_set1_ps(-0.0f), _vx_2));
+                        __m256 _vs = _mm256_add_ps(_mm256_div_ps(_mm256_mul_ps(_mm256_set1_ps(0.619014f), _vx_2), _vd), _mm256_set1_ps(0.5f));
+                        __m256 _vds = _mm256_div_ps(_mm256_mul_ps(_mm256_set1_ps(0.619014f), _mm256_set1_ps(1.369594f)), _mm256_mul_ps(_vd, _vd));
+                        _mm256_storeu_ps((dz) + i, _mm256_mul_ps(_mm256_loadu_ps((dh) + i), _mm256_add_ps(_vs, _mm256_mul_ps(_vx_2, _vds))));
+                        __m256 _vx_3 = _mm256_loadu_ps(((z) + (8)) + i);
+                        __m256 _vd_1 = _mm256_add_ps(_mm256_set1_ps(1.369594f), _mm256_andnot_ps(_mm256_set1_ps(-0.0f), _vx_3));
+                        __m256 _vs_1 = _mm256_add_ps(_mm256_div_ps(_mm256_mul_ps(_mm256_set1_ps(0.619014f), _vx_3), _vd_1), _mm256_set1_ps(0.5f));
+                        __m256 _vds_1 = _mm256_div_ps(_mm256_mul_ps(_mm256_set1_ps(0.619014f), _mm256_set1_ps(1.369594f)), _mm256_mul_ps(_vd_1, _vd_1));
+                        _mm256_storeu_ps(((dz) + (8)) + i, _mm256_mul_ps(_mm256_loadu_ps(((dh) + (8)) + i), _mm256_add_ps(_vs_1, _mm256_mul_ps(_vx_3, _vds_1))));
+                        __m256 _vx_4 = _mm256_loadu_ps(((z) + (16)) + i);
+                        __m256 _vd_2 = _mm256_add_ps(_mm256_set1_ps(1.369594f), _mm256_andnot_ps(_mm256_set1_ps(-0.0f), _vx_4));
+                        __m256 _vs_2 = _mm256_add_ps(_mm256_div_ps(_mm256_mul_ps(_mm256_set1_ps(0.619014f), _vx_4), _vd_2), _mm256_set1_ps(0.5f));
+                        __m256 _vds_2 = _mm256_div_ps(_mm256_mul_ps(_mm256_set1_ps(0.619014f), _mm256_set1_ps(1.369594f)), _mm256_mul_ps(_vd_2, _vd_2));
+                        _mm256_storeu_ps(((dz) + (16)) + i, _mm256_mul_ps(_mm256_loadu_ps(((dh) + (16)) + i), _mm256_add_ps(_vs_2, _mm256_mul_ps(_vx_4, _vds_2))));
+                        __m256 _vx_5 = _mm256_loadu_ps(((z) + (24)) + i);
+                        __m256 _vd_3 = _mm256_add_ps(_mm256_set1_ps(1.369594f), _mm256_andnot_ps(_mm256_set1_ps(-0.0f), _vx_5));
+                        __m256 _vs_3 = _mm256_add_ps(_mm256_div_ps(_mm256_mul_ps(_mm256_set1_ps(0.619014f), _vx_5), _vd_3), _mm256_set1_ps(0.5f));
+                        __m256 _vds_3 = _mm256_div_ps(_mm256_mul_ps(_mm256_set1_ps(0.619014f), _mm256_set1_ps(1.369594f)), _mm256_mul_ps(_vd_3, _vd_3));
+                        _mm256_storeu_ps(((dz) + (24)) + i, _mm256_mul_ps(_mm256_loadu_ps(((dh) + (24)) + i), _mm256_add_ps(_vs_3, _mm256_mul_ps(_vx_5, _vds_3))));
+                    }
+                    for (; i < _vn_8; i += 8) {
+                        __m256 _vx_2 = _mm256_loadu_ps((z) + i);
+                        __m256 _vd = _mm256_add_ps(_mm256_set1_ps(1.369594f), _mm256_andnot_ps(_mm256_set1_ps(-0.0f), _vx_2));
+                        __m256 _vs = _mm256_add_ps(_mm256_div_ps(_mm256_mul_ps(_mm256_set1_ps(0.619014f), _vx_2), _vd), _mm256_set1_ps(0.5f));
+                        __m256 _vds = _mm256_div_ps(_mm256_mul_ps(_mm256_set1_ps(0.619014f), _mm256_set1_ps(1.369594f)), _mm256_mul_ps(_vd, _vd));
+                        _mm256_storeu_ps((dz) + i, _mm256_mul_ps(_mm256_loadu_ps((dh) + i), _mm256_add_ps(_vs, _mm256_mul_ps(_vx_2, _vds))));
+                    }
+                    for (; i < _end_31; ++i) {
+                        float x = (z)[i];
+                        float d = (1.369594f + fabsf(x));
+                        float s = (((0.619014f * x) / d) + 0.5f);
+                        float ds = ((0.619014f * 1.369594f) / (d * d));
+                        (dz)[i] = ((dh)[i] * (s + (x * ds)));
+                    }
+                }
+                #elif defined(__ARM_NEON)
+                {
+                    size_t i = 0;
+                    const size_t _vn_9 = _end_31 & ~(size_t)3;
+                    const size_t _vns_5 = _end_31 & ~(size_t)15;
+                    for (; i < _vns_5; i += 16) {
+                        float32x4_t _vx_6 = vld1q_f32((z) + i);
+                        float32x4_t _vd_4 = vaddq_f32(vdupq_n_f32(1.369594f), vabsq_f32(_vx_6));
+                        float32x4_t _vs_4 = vaddq_f32(vdivq_f32(vmulq_f32(vdupq_n_f32(0.619014f), _vx_6), _vd_4), vdupq_n_f32(0.5f));
+                        float32x4_t _vds_4 = vdivq_f32(vmulq_f32(vdupq_n_f32(0.619014f), vdupq_n_f32(1.369594f)), vmulq_f32(_vd_4, _vd_4));
+                        vst1q_f32((dz) + i, vmulq_f32(vld1q_f32((dh) + i), vaddq_f32(_vs_4, vmulq_f32(_vx_6, _vds_4))));
+                        float32x4_t _vx_7 = vld1q_f32(((z) + (4)) + i);
+                        float32x4_t _vd_5 = vaddq_f32(vdupq_n_f32(1.369594f), vabsq_f32(_vx_7));
+                        float32x4_t _vs_5 = vaddq_f32(vdivq_f32(vmulq_f32(vdupq_n_f32(0.619014f), _vx_7), _vd_5), vdupq_n_f32(0.5f));
+                        float32x4_t _vds_5 = vdivq_f32(vmulq_f32(vdupq_n_f32(0.619014f), vdupq_n_f32(1.369594f)), vmulq_f32(_vd_5, _vd_5));
+                        vst1q_f32(((dz) + (4)) + i, vmulq_f32(vld1q_f32(((dh) + (4)) + i), vaddq_f32(_vs_5, vmulq_f32(_vx_7, _vds_5))));
+                        float32x4_t _vx_8 = vld1q_f32(((z) + (8)) + i);
+                        float32x4_t _vd_6 = vaddq_f32(vdupq_n_f32(1.369594f), vabsq_f32(_vx_8));
+                        float32x4_t _vs_6 = vaddq_f32(vdivq_f32(vmulq_f32(vdupq_n_f32(0.619014f), _vx_8), _vd_6), vdupq_n_f32(0.5f));
+                        float32x4_t _vds_6 = vdivq_f32(vmulq_f32(vdupq_n_f32(0.619014f), vdupq_n_f32(1.369594f)), vmulq_f32(_vd_6, _vd_6));
+                        vst1q_f32(((dz) + (8)) + i, vmulq_f32(vld1q_f32(((dh) + (8)) + i), vaddq_f32(_vs_6, vmulq_f32(_vx_8, _vds_6))));
+                        float32x4_t _vx_9 = vld1q_f32(((z) + (12)) + i);
+                        float32x4_t _vd_7 = vaddq_f32(vdupq_n_f32(1.369594f), vabsq_f32(_vx_9));
+                        float32x4_t _vs_7 = vaddq_f32(vdivq_f32(vmulq_f32(vdupq_n_f32(0.619014f), _vx_9), _vd_7), vdupq_n_f32(0.5f));
+                        float32x4_t _vds_7 = vdivq_f32(vmulq_f32(vdupq_n_f32(0.619014f), vdupq_n_f32(1.369594f)), vmulq_f32(_vd_7, _vd_7));
+                        vst1q_f32(((dz) + (12)) + i, vmulq_f32(vld1q_f32(((dh) + (12)) + i), vaddq_f32(_vs_7, vmulq_f32(_vx_9, _vds_7))));
+                    }
+                    for (; i < _vn_9; i += 4) {
+                        float32x4_t _vx_6 = vld1q_f32((z) + i);
+                        float32x4_t _vd_4 = vaddq_f32(vdupq_n_f32(1.369594f), vabsq_f32(_vx_6));
+                        float32x4_t _vs_4 = vaddq_f32(vdivq_f32(vmulq_f32(vdupq_n_f32(0.619014f), _vx_6), _vd_4), vdupq_n_f32(0.5f));
+                        float32x4_t _vds_4 = vdivq_f32(vmulq_f32(vdupq_n_f32(0.619014f), vdupq_n_f32(1.369594f)), vmulq_f32(_vd_4, _vd_4));
+                        vst1q_f32((dz) + i, vmulq_f32(vld1q_f32((dh) + i), vaddq_f32(_vs_4, vmulq_f32(_vx_6, _vds_4))));
+                    }
+                    for (; i < _end_31; ++i) {
+                        float x = (z)[i];
+                        float d = (1.369594f + fabsf(x));
+                        float s = (((0.619014f * x) / d) + 0.5f);
+                        float ds = ((0.619014f * 1.369594f) / (d * d));
+                        (dz)[i] = ((dh)[i] * (s + (x * ds)));
+                    }
+                }
+                #else
+                for (size_t i = 0; i < _end_31; ++i) {
+                    float x = (z)[i];
+                    float d = (1.369594f + fabsf(x));
+                    float s = (((0.619014f * x) / d) + 0.5f);
+                    float ds = ((0.619014f * 1.369594f) / (d * d));
+                    (dz)[i] = ((dh)[i] * (s + (x * ds)));
+                }
+                #endif
+            } else {
+                const size_t _end_32 = (size_t)(64);
+                #if defined(__AVX2__)
+                {
+                    size_t i = 0;
+                    const size_t _vn_10 = _end_32 & ~(size_t)7;
+                    const size_t _vns_6 = _end_32 & ~(size_t)31;
+                    for (; i < _vns_6; i += 32) {
+                        __m256 _vd_8 = _mm256_add_ps(_mm256_set1_ps(1.369594f), _mm256_andnot_ps(_mm256_set1_ps(-0.0f), _mm256_loadu_ps((z) + i)));
+                        _mm256_storeu_ps((dz) + i, _mm256_mul_ps(_mm256_loadu_ps((dh) + i), _mm256_div_ps(_mm256_mul_ps(_mm256_set1_ps(0.619014f), _mm256_set1_ps(1.369594f)), _mm256_mul_ps(_vd_8, _vd_8))));
+                        __m256 _vd_9 = _mm256_add_ps(_mm256_set1_ps(1.369594f), _mm256_andnot_ps(_mm256_set1_ps(-0.0f), _mm256_loadu_ps(((z) + (8)) + i)));
+                        _mm256_storeu_ps(((dz) + (8)) + i, _mm256_mul_ps(_mm256_loadu_ps(((dh) + (8)) + i), _mm256_div_ps(_mm256_mul_ps(_mm256_set1_ps(0.619014f), _mm256_set1_ps(1.369594f)), _mm256_mul_ps(_vd_9, _vd_9))));
+                        __m256 _vd_10 = _mm256_add_ps(_mm256_set1_ps(1.369594f), _mm256_andnot_ps(_mm256_set1_ps(-0.0f), _mm256_loadu_ps(((z) + (16)) + i)));
+                        _mm256_storeu_ps(((dz) + (16)) + i, _mm256_mul_ps(_mm256_loadu_ps(((dh) + (16)) + i), _mm256_div_ps(_mm256_mul_ps(_mm256_set1_ps(0.619014f), _mm256_set1_ps(1.369594f)), _mm256_mul_ps(_vd_10, _vd_10))));
+                        __m256 _vd_11 = _mm256_add_ps(_mm256_set1_ps(1.369594f), _mm256_andnot_ps(_mm256_set1_ps(-0.0f), _mm256_loadu_ps(((z) + (24)) + i)));
+                        _mm256_storeu_ps(((dz) + (24)) + i, _mm256_mul_ps(_mm256_loadu_ps(((dh) + (24)) + i), _mm256_div_ps(_mm256_mul_ps(_mm256_set1_ps(0.619014f), _mm256_set1_ps(1.369594f)), _mm256_mul_ps(_vd_11, _vd_11))));
+                    }
+                    for (; i < _vn_10; i += 8) {
+                        __m256 _vd_8 = _mm256_add_ps(_mm256_set1_ps(1.369594f), _mm256_andnot_ps(_mm256_set1_ps(-0.0f), _mm256_loadu_ps((z) + i)));
+                        _mm256_storeu_ps((dz) + i, _mm256_mul_ps(_mm256_loadu_ps((dh) + i), _mm256_div_ps(_mm256_mul_ps(_mm256_set1_ps(0.619014f), _mm256_set1_ps(1.369594f)), _mm256_mul_ps(_vd_8, _vd_8))));
+                    }
+                    for (; i < _end_32; ++i) {
+                        float d = (1.369594f + fabsf((z)[i]));
+                        (dz)[i] = ((dh)[i] * ((0.619014f * 1.369594f) / (d * d)));
+                    }
+                }
+                #elif defined(__ARM_NEON)
+                {
+                    size_t i = 0;
+                    const size_t _vn_11 = _end_32 & ~(size_t)3;
+                    const size_t _vns_7 = _end_32 & ~(size_t)15;
+                    for (; i < _vns_7; i += 16) {
+                        float32x4_t _vd_12 = vaddq_f32(vdupq_n_f32(1.369594f), vabsq_f32(vld1q_f32((z) + i)));
+                        vst1q_f32((dz) + i, vmulq_f32(vld1q_f32((dh) + i), vdivq_f32(vmulq_f32(vdupq_n_f32(0.619014f), vdupq_n_f32(1.369594f)), vmulq_f32(_vd_12, _vd_12))));
+                        float32x4_t _vd_13 = vaddq_f32(vdupq_n_f32(1.369594f), vabsq_f32(vld1q_f32(((z) + (4)) + i)));
+                        vst1q_f32(((dz) + (4)) + i, vmulq_f32(vld1q_f32(((dh) + (4)) + i), vdivq_f32(vmulq_f32(vdupq_n_f32(0.619014f), vdupq_n_f32(1.369594f)), vmulq_f32(_vd_13, _vd_13))));
+                        float32x4_t _vd_14 = vaddq_f32(vdupq_n_f32(1.369594f), vabsq_f32(vld1q_f32(((z) + (8)) + i)));
+                        vst1q_f32(((dz) + (8)) + i, vmulq_f32(vld1q_f32(((dh) + (8)) + i), vdivq_f32(vmulq_f32(vdupq_n_f32(0.619014f), vdupq_n_f32(1.369594f)), vmulq_f32(_vd_14, _vd_14))));
+                        float32x4_t _vd_15 = vaddq_f32(vdupq_n_f32(1.369594f), vabsq_f32(vld1q_f32(((z) + (12)) + i)));
+                        vst1q_f32(((dz) + (12)) + i, vmulq_f32(vld1q_f32(((dh) + (12)) + i), vdivq_f32(vmulq_f32(vdupq_n_f32(0.619014f), vdupq_n_f32(1.369594f)), vmulq_f32(_vd_15, _vd_15))));
+                    }
+                    for (; i < _vn_11; i += 4) {
+                        float32x4_t _vd_12 = vaddq_f32(vdupq_n_f32(1.369594f), vabsq_f32(vld1q_f32((z) + i)));
+                        vst1q_f32((dz) + i, vmulq_f32(vld1q_f32((dh) + i), vdivq_f32(vmulq_f32(vdupq_n_f32(0.619014f), vdupq_n_f32(1.369594f)), vmulq_f32(_vd_12, _vd_12))));
+                    }
+                    for (; i < _end_32; ++i) {
+                        float d = (1.369594f + fabsf((z)[i]));
+                        (dz)[i] = ((dh)[i] * ((0.619014f * 1.369594f) / (d * d)));
+                    }
+                }
+                #else
+                for (size_t i = 0; i < _end_32; ++i) {
+                    float d = (1.369594f + fabsf((z)[i]));
+                    (dz)[i] = ((dh)[i] * ((0.619014f * 1.369594f) / (d * d)));
+                }
+                #endif
+            }
+        }
+    }
+}
+
+XL_EXPORT void xl_xvm_tr_adamw(float *restrict p, float *restrict g, float *restrict m, float *restrict v, float lr, float bc1, float bc2, float wd, size_t n) {
+    float eps = 1e-8f;
+    float b1 = 0.9f;
+    float b2 = 0.999f;
+    const size_t _end_33 = (size_t)(n);
+    for (size_t i = (size_t)(0); i < _end_33; ++i) {
+        float gi = (g)[i];
+        float mi = ((b1 * (m)[i]) + ((1.0f - b1) * gi));
+        float vi = ((b2 * (v)[i]) + (((1.0f - b2) * gi) * gi));
+        (m)[i] = mi;
+        (v)[i] = vi;
+        float mh = (mi / bc1);
+        float vh = (vi / bc2);
+        (p)[i] = (((p)[i] * (1.0f - (lr * wd))) - ((lr * mh) / (sqrtf(vh) + eps)));
+    }
 }
 
