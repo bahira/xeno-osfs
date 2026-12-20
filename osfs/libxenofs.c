@@ -191,6 +191,7 @@ static FILE *(*real_fopen64)(const char *, const char *) = NULL;
 static ssize_t (*real_read)(int, void *, size_t) = NULL;
 static FILE *(*real_fdopen)(int, const char *) = NULL;
 static ssize_t (*real_pread64)(int, void *, size_t, off_t) = NULL;
+static int (*real_fileno)(FILE *) = NULL;
 static int (*real_close)(int) = NULL;
 static void *(*real_mmap)(void *, size_t, int, int, int, off_t) = NULL;
 static void *(*real_mmap64)(void *, size_t, int, int, int, off64_t) = NULL;
@@ -212,6 +213,7 @@ static ssize_t (*real_copy_file_range)(int, off64_t *, int, off64_t *, size_t, u
 static void init_hooks(void) {
     HOOK(open) HOOK(open64) HOOK(openat) HOOK(openat64) HOOK(fopen) HOOK(fopen64)
     HOOK(read) HOOK(pread64) HOOK(fdopen) HOOK(close) HOOK(mmap) HOOK(mmap64) HOOK(munmap)
+    HOOK(fileno)
     HOOK(dup) HOOK(dup2) HOOK(dup3) HOOK(fcntl)
     HOOK(stat) HOOK(stat64) HOOK(fstatat) HOOK(statx)
     HOOK(splice) HOOK(sendfile) HOOK(sendfile64) HOOK(copy_file_range)
@@ -730,7 +732,7 @@ int openat64(int d, const char *p, int f, ...) {
 }
 // ---- stdio sur fichier lazy : glibc lit via __read interne (non interposable) -> on fournit un
 // flux fopencookie dont la lecture passe par lazy_pread. Couvre TOUTES les fonctions stdio
-// (fread, fgets, getc, fscanf...). Contrepartie : fileno() == -1 sur ce flux.
+// (fread, fgets, getc, fscanf...). fileno() est interposé : il rend le memfd sous-jacent (posix_fadvise/mmap des consommateurs).
 typedef struct { int fd; uint64_t pos; } lzck_t;
 static ssize_t lzck_read(void *c, char *buf, size_t n) {
     lzck_t *k = c;
@@ -747,7 +749,36 @@ static int lzck_seek(void *c, off64_t *off, int wh) {
     if (base + *off < 0) { errno = EINVAL; return -1; }
     k->pos = (uint64_t)(base + *off); *off = (off64_t)k->pos; return 0;
 }
-static int lzck_close(void *c) { lzck_t *k = c; int r = close(k->fd); free(k); return r; }
+// registre des flux fopencookie : fileno() d'un flux cookie vaut -1 chez glibc, mais les
+// consommateurs (llama.cpp) font posix_fadvise(fileno(f)) puis mmap(fileno(f)) -> EBADF.
+// On rend le memfd sous-jacent pour que mmap passe par le chemin guard-page lazy.
+typedef struct { FILE *fp; void *cookie; int fd; } lzstream_t;
+static lzstream_t g_lzs[128];
+static int g_nlzs;
+static void lzstream_add(FILE *fp, void *cookie, int fd) {
+    pthread_mutex_lock(&g_lock);
+    if (g_nlzs < 128) { g_lzs[g_nlzs].fp = fp; g_lzs[g_nlzs].cookie = cookie; g_lzs[g_nlzs].fd = fd; g_nlzs++; }
+    pthread_mutex_unlock(&g_lock);
+}
+static void lzstream_del(void *cookie) {
+    pthread_mutex_lock(&g_lock);
+    for (int i = 0; i < g_nlzs; i++) if (g_lzs[i].cookie == cookie) { g_lzs[i] = g_lzs[--g_nlzs]; break; }
+    pthread_mutex_unlock(&g_lock);
+}
+static int lzstream_fd(FILE *fp) {
+    int fd = -1;
+    pthread_mutex_lock(&g_lock);
+    for (int i = 0; i < g_nlzs; i++) if (g_lzs[i].fp == fp) { fd = g_lzs[i].fd; break; }
+    pthread_mutex_unlock(&g_lock);
+    return fd;
+}
+int fileno(FILE *fp) {
+    init_hooks();
+    int fd = lzstream_fd(fp);
+    return fd >= 0 ? fd : real_fileno(fp);
+}
+static void lzstream_del(void *cookie);
+static int lzck_close(void *c) { lzstream_del(c); lzck_t *k = c; int r = close(k->fd); free(k); return r; }
 static FILE *lazy_stream(int fd, const char *m) { // NULL si fd non lazy ou mode inscriptible
     entry_t *e = tab_find(fd);
     if (!e || !e->lazy || !m || m[0] != 'r' || strchr(m, '+')) return NULL;
@@ -756,7 +787,7 @@ static FILE *lazy_stream(int fd, const char *m) { // NULL si fd non lazy ou mode
     k->fd = fd; k->pos = cur > 0 ? (uint64_t)cur : 0;
     cookie_io_functions_t io = { lzck_read, NULL, lzck_seek, lzck_close };
     FILE *fp = fopencookie(k, "r", io);
-    if (!fp) free(k);
+    if (!fp) free(k); else lzstream_add(fp, k, fd);
     return fp;
 }
 FILE *fdopen(int fd, const char *m) {
