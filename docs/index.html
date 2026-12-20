@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>xeno-osfs - compressed virtual filesystem</title>
+  <style>
+    :root { color-scheme: dark; }
+    body { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; margin: 0;
+           background: #0b0e11; color: #d7dde3; line-height: 1.55; }
+    main { max-width: 52rem; margin: 0 auto; padding: 4rem 1.25rem 5rem; }
+    h1 { font-size: 2rem; margin: 0 0 .25rem; color: #7fd7a8; letter-spacing: .04em; }
+    .sub { color: #8a97a3; margin: 0 0 3rem; }
+    h2 { font-size: .8rem; text-transform: uppercase; letter-spacing: .18em; color: #8a97a3;
+         margin: 2.5rem 0 1rem; font-weight: 600; }
+    .card { border: 1px solid #1d242b; border-radius: 6px; padding: 1.25rem 1.5rem;
+            margin: 0 0 1rem; background: #0f1418; }
+    .card h3 { margin: 0 0 .5rem; font-size: 1rem; color: #e8eef4; }
+    .card p { margin: 0 0 .6rem; }
+    .num { color: #7fd7a8; }
+    .run { color: #5c6a78; font-size: .85em; }
+    a { color: #6cb2ff; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    ul { margin: .5rem 0 0; padding-left: 1.1rem; }
+    li { margin: .15rem 0; }
+    footer { margin-top: 3.5rem; color: #5c6a78; font-size: .85rem; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>xeno-osfs</h1>
+  <p class="sub">Transparent compressed virtual filesystem for AI weights and large binary containers - Linux <code>LD_PRELOAD</code> and Windows IAT.</p>
+
+  <h2>What it does</h2>
+  <div class="card">
+    <p>Your model file stays compressed on disk as <code>model.bin.xeno</code>; unchanged applications
+       <code>open</code>, <code>stat</code> and <code>mmap</code> <code>model.bin</code> bit-for-bit.
+       On Linux the VFS decodes on demand inside a bounded window
+       (<code>PROT_NONE</code> + <code>SIGSEGV</code>, FIFO memfd eviction) without root.</p>
+  </div>
+
+  <h2>Verified</h2>
+  <div class="card">
+    <ul>
+      <li>VFS suites: <span class="num">17/17</span> (v2) + <span class="num">25/25</span> (lazy), 8 MiB memfd cap</li>
+      <li><span class="num">4.4 GiB</span> virtual container scanned bit-exactly on a <span class="num">3.5 GiB</span> RAM host</li>
+      <li><code>llama.cpp</code> runs under the VFS with <span class="num">exact perplexity</span>
+          (5273.5090 == plain), model mapping <span class="num">29,536 kB file-backed</span> of a
+          1,376,288 kB peak (<code>smaps</code>, run <span class="run">50578067834</span>)</li>
+      <li>pure-mmap load <span class="num">34 MiB</span> vs 808 MiB eager, <code>sha256</code> identical</li>
+    </ul>
+  </div>
+
+  <h2>Links</h2>
+  <ul>
+    <li><a href="https://github.com/bahira/xeno-osfs">Repository &amp; README</a> - full verification table and honest limits</li>
+    <li><a href="https://github.com/bahira/xeno">bahira/xeno</a> - core library</li>
+    <li><a href="https://github.com/bahira/xeno/blob/main/docs/XENO_OS_lazy.md">Lazy VFS design notes</a></li>
+    <li><a href="https://bahira.github.io/">All projects</a></li>
+  </ul>
+
+  <footer>Every number comes from a CI run log; negatives are published too.</footer>
+</main>
+</body>
+</html>

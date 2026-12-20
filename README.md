@@ -84,6 +84,7 @@ bash tests/osfs_xl_test.sh   # compares raw vs eager vs lazy stdio vs PROT_NONE/
 | **`tests/osfs_xl_test.sh` (`XL` in `XENO-OS`)** | `8 MiB` Gaussian BF16 (`16` tiles, `6.30 MB` `XNF2` = `75.13%`): `checksum=207.618113`, `out_hash=d60edc306db440b5` — **exact match** across raw, eager, lazy stdio, and lazy `mmap` | WSL `XenoUbuntu` + Windows `MinGW` |
 | **`osfs/win/test_xenofs.ps1` (Windows)** | **`PASS`**: `os.path.exists`, `os.stat().st_size`, `mmap.mmap`, `certutil -hashfile`, `XL-in-XENO-OS`, and `XVM` (`spiral` **`2.95×`** `100%`, `tiny_lm` **`1.41×`** `100%`) bit-exact | [CI #49662641739](https://github.com/bahira/xeno-osfs/actions/runs/49662641739) (`windows-latest`) |
 | **`tests/osfs_vm_test.sh` (`XVM` Linux)** | **`36 MiB`** virtual BF16 inside **`2 MiB`** window (**`18×`**) bit-exact (`out_hash=bfa993c06a5d2036`); bound-skip **`96/192` tiles** (`0` drift); `ACT` **`3.28×–43.53×`**; `xvm train` **`100.0%` Spiral (`1.25×`) + `100.0%` `tiny_lm` (`1.04×`, loss `2.7734→0.0003`)** | [CI #49662641739](https://github.com/bahira/xeno-osfs/actions/runs/49662641739) (`ubuntu-latest`) |
+| **`llama.cpp` under `XVM` (real model)** | `llama-perplexity` through the lazy VFS: PPL **`5273.5090` == plain** and `XENO-B243` **`5246.3676` == non-XVM** (exact); `smaps` peak **`1 376 288 kB` = `1 346 752 kB` anonymous + `29 536 kB` file-backed** - the model mapping stays inside the window; pure-mmap load **`34 MiB` vs `808 MiB`** eager (`sha256` identical) | [CI #50578067834](https://github.com/bahira/xeno/actions/runs/50578067834) (`ubuntu-latest`) |
 
 Full verbatim GitHub Actions outputs (Linux & Windows runners) are snapshotted in [`docs/CI.md`](docs/CI.md).
 
@@ -94,7 +95,7 @@ Full verbatim GitHub Actions outputs (Linux & Windows runners) are snapshotted i
 - **Not a kernel filesystem:** Applications compiled with `-static` or issuing raw syscalls directly (e.g., bare-metal `llm.asm`) bypass `LD_PRELOAD` and Win32 IAT hooks ([`docs/XENO_OS_llm_asm.md`](https://github.com/bahira/xeno/blob/main/docs/XENO_OS_llm_asm.md)).
 - **Windows vs Linux residency model:** Only Linux (`libxenofs.so`) implements bounded FIFO `FALLOC_FL_PUNCH_HOLE` + `PROT_NONE`/`SIGSEGV` eviction; Windows lazily decodes `XNF2` blocks on `ReadFile` and materializes on `CreateFileMapping` (`ProjFS` is unimplemented because it requires admin rights).
 - **Random-access overhead:** Sequential scans decode each block once (`338 MB/s`–`1.7 GB/s`); uncached random small reads re-decode `32 KiB` (`XNF2`) or `2 MiB` (`XN2G`) units per miss.
-- **`fileno()` on lazy stdio:** Under Linux lazy `fopen`, `fopencookie` returns `-1` for `fileno()` (documented glibc tradeoff).
+- **`fileno()` on lazy stdio:** `fileno()` is interposed and returns the underlying `memfd` (the fd is a real file-backed descriptor), so consumers that call `posix_fadvise(fileno(f))` then `mmap(fileno(f))` work - `llama.cpp` does exactly this. stdio reads still go through the `fopencookie` path rather than the fd itself.
 - **Writable `mmap` (`PROT_WRITE`):** Forces eager materialization on Linux.
 
 ---
