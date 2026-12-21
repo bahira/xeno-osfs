@@ -28,7 +28,7 @@ chk(){ if [ "$1" = "$2" ]; then PASS=$((PASS+1)); echo "  ✅ $3"; else FAIL=$((
 if [ "${BIG:-0}" = 1 ]; then G_MIB=100; Z_MIB=4080; V_MIB=4400; else G_MIB=24; Z_MIB=104; V_MIB=64; fi
 
 echo "== build =="
-gcc -O2 -mavx2 -mbmi2 -mfma -fopenmp -shared -fPIC osfs/libxenofs.c -o "$XP" -ldl || { echo "❌ build libxenofs.so"; exit 1; }
+gcc -O2 -mavx2 -mbmi2 -mfma -fopenmp -shared -fPIC osfs/libxenofs.c -o "$XP" -ldl -lm || { echo "❌ build libxenofs.so"; exit 1; }
 gcc -O2 -mavx2 -mbmi2 -mfma tests/xenofs_genpack.c -o "$GP" -lm || { echo "❌ build genpack"; exit 1; }
 
 echo "== génération (sans matérialiser l'original) =="

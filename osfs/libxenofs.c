@@ -29,12 +29,13 @@
 //     sous garde sigsetjmp ; conteneur corrompu => read/pread/open : EIO ; mmap : SIGBUS.
 //     Jamais de zéros silencieux, jamais de crash du process sur un read.
 //
-// Build : gcc -O3 -march=native -mavx2 -mbmi2 -mfma -fopenmp -shared -fPIC libxenofs.c -o libxenofs.so -ldl
+// Build : gcc -O3 -march=native -mavx2 -mbmi2 -mfma -fopenmp -shared -fPIC libxenofs.c -o libxenofs.so -ldl -lm
 // Usage : LD_PRELOAD=./libxenofs.so sha256sum modele.bf16   (avec seul .bf16.xeno sur disque)
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
+#include <math.h>
 #include <stdarg.h>
 #include <string.h>
 #include <fcntl.h>
@@ -50,9 +51,13 @@ extern void __chk_fail(void) __attribute__((noreturn));
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/sendfile.h>
+#include <sys/uio.h>
 #ifdef __linux__
 #include <linux/stat.h>
 #include <linux/falloc.h>
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001U
+#endif
 #endif
 #include <immintrin.h>
 #include <omp.h>
@@ -96,22 +101,26 @@ static void bwt_inv_wk(const uint8_t *in, size_t N, uint32_t pidx, uint8_t *out,
     uint32_t pos = pidx;
     for (int64_t i = (int64_t)N-1; i >= 0; i--) { out[i] = in[pos]; pos = lf[pos]; }
 }
-static void lzp_dec_wk(const uint8_t *in, size_t clen, uint8_t esc, uint8_t *out, int32_t *h) {
+static void lzp_dec_wk(const uint8_t *in, size_t clen, uint8_t esc, uint8_t *out, size_t ocap, int32_t *h) {
     memset(h, -1, 65536*4); size_t ip = 0, op = 0;
-    while (op < 4 && ip < clen) { uint8_t b = in[ip++]; if (b == esc) ip++; out[op++] = b; }
-    while (ip < clen) {
+    while (op < 4 && op < ocap && ip < clen) { uint8_t b = in[ip++]; if (b == esc) ip++; out[op++] = b; }
+    while (ip < clen && op < ocap) {
         uint32_t ctx = ((uint32_t)out[op-4]<<24)|((uint32_t)out[op-3]<<16)|((uint32_t)out[op-2]<<8)|out[op-1];
         int32_t ref = h[(ctx*2654435761u)>>16]; h[(ctx*2654435761u)>>16] = (int32_t)op; uint8_t b = in[ip++];
-        if (b == esc) { uint8_t code = in[ip++]; if (code == 0) out[op++] = esc;
+        if (b == esc) { if (ip >= clen) break; uint8_t code = in[ip++]; if (code == 0) out[op++] = esc;
             else { size_t m = (size_t)code+2, r = (size_t)ref;
+                if (ref < 0 || r >= op || m > ocap - op) break;
                 for (size_t k = 0; k < m; k++) { if (k > 0) { uint32_t c2 = ((uint32_t)out[op-4]<<24)|((uint32_t)out[op-3]<<16)|((uint32_t)out[op-2]<<8)|out[op-1]; h[(c2*2654435761u)>>16] = (int32_t)op; } out[op] = out[r+k]; op++; } } }
         else out[op++] = b;
     }
 }
-static void dec_m4_wk(const uint8_t *in, size_t clen, uint8_t *out, uint8_t *wk) {
+static int dec_m4_wk(const uint8_t *in, size_t clen, size_t cap, uint8_t *out, uint8_t *wk) {
+    if (!in || !out || clen < 9) return 0;
     uint8_t mtf[256]; for (int i = 0; i < 256; i++) mtf[i] = (uint8_t)i;
-    size_t hp = 0; uint8_t ul = in[hp++]; uint8_t esc = ul ? in[hp++] : 0;
+    size_t hp = 0; uint8_t ul = in[hp++]; if (ul && clen < 10) return 0;
+    uint8_t esc = ul ? in[hp++] : 0;
     uint32_t sn = 0, pidx = 0; memcpy(&sn, in+hp, 4); hp += 4; memcpy(&pidx, in+hp, 4); hp += 4;
+    if (sn > cap || (sn > 0 && pidx >= sn)) return 0;
     uint8_t *bwt = wk; uint8_t *lo = wk + (size_t)sn + 16; uint32_t *lf = (uint32_t *)(lo + (size_t)sn + 16);
     int32_t *ht = (int32_t *)(lf + (size_t)sn + 4);
     uint16_t fr[16]; for (int i = 0; i < 16; i++) fr[i] = 1; uint32_t tot = 16;
@@ -121,29 +130,36 @@ static void dec_m4_wk(const uint8_t *in, size_t clen, uint8_t *out, uint8_t *wk)
     size_t oi = 0; int pend = -1;
     while (oi < sn) { int sym; if (pend >= 0) { sym = pend; pend = -1; } else XRD16W(sym);
         if (sym == 0 || sym == 1) { size_t run = 0, w = 1; while (sym == 0 || sym == 1) { run += (size_t)(sym+1)*w; w <<= 1; if (oi+run >= sn) { sym = -1; break; } XRD16W(sym); }
-            if (sym >= 0) pend = sym; memset(bwt+oi, mtf[0], run); oi += run; }
-        else { int idx; if (sym <= 14) idx = sym-1; else { int hi, lo2; XRD16W(hi); XRD16W(lo2); idx = ((hi<<4)|lo2)+14; }
+            if (sym >= 0) pend = sym;
+            if (run > sn - oi) return 0;
+            memset(bwt+oi, mtf[0], run); oi += run; }
+        else { int idx; if (sym <= 14) idx = sym-1; else { int hi, lo2; XRD16W(hi); XRD16W(lo2); idx = ((hi<<4)|lo2)+14; if (idx > 255) return 0; }
             uint8_t b = mtf[idx]; memmove(mtf+1, mtf, (size_t)idx); mtf[0] = b; bwt[oi++] = b; } }
     #undef XRD16W
-    if (ul) { bwt_inv_wk(bwt, sn, pidx, lo, lf); lzp_dec_wk(lo, sn, esc, out, ht); }
+    if (ul) { bwt_inv_wk(bwt, sn, pidx, lo, lf); lzp_dec_wk(lo, sn, esc, out, cap, ht); }
     else bwt_inv_wk(bwt, sn, pidx, out, lf);
+    return 1;
 }
 // clone AS-safe de xeno_decompress_auto (tout workspace externe)
 static size_t decompress_wk(const uint8_t *in, size_t clen, uint8_t *out, size_t on, uint8_t *wk) {
-    if (clen < 9 || in[0] != 'X' || in[1] != 'N' || in[2] != '2' || in[3] != '7') return 0;
+    if (!in || !out || clen < 9 || in[0] != 'X' || in[1] != 'N' || in[2] != '2' || in[3] != '7') return 0;
     uint8_t mb = in[4] & 0x7F; int ext = in[4] & 0x80; uint64_t n = 0;
     if (ext) { if (clen < 13) return 0; memcpy(&n, in+5, 8); } else { uint32_t o32; memcpy(&o32, in+5, 4); n = o32; }
+    if (mb > 5 || n != on) return 0;
     size_t hsz = ext ? 13 : 9; const uint8_t *pl = in+hsz; size_t pln = clen-hsz;
+    if (mb == 0 && on > pln) return 0;
+    if ((mb == 2 || mb == 5) && (on & 3)) return 0;
     uint8_t *wk25 = wk;
     uint8_t *wk1  = wk + on*6 + 65536;
     uint8_t *wk4  = wk1 + (4096*16*2 + 4096*2);
+    int ok = 1;
     if (mb == 0) memcpy(out, pl, on);
     else if (mb == 1) dec_m1_wk(pl, pln, on, out, wk1);
-    else if (mb == 2) xeno_dec_m2(pl, on/4, (int32_t *)out, wk25);
-    else if (mb == 3) xeno_dec_m3(pl, out, wk25);
-    else if (mb == 4) dec_m4_wk(pl, pln, out, wk4);
-    else if (mb == 5) xeno_dec_m5(pl, on/4, (float *)out, wk25);
-    return (size_t)n;
+    else if (mb == 2) ok = xeno_dec_m2_b(pl, pln, on/4, (int32_t *)out, wk25);
+    else if (mb == 3) ok = xeno_dec_m3_b(pl, pln, on, out, wk25);
+    else if (mb == 4) ok = dec_m4_wk(pl, pln, on, out, wk4);
+    else if (mb == 5) ok = xeno_dec_m5_b(pl, pln, on/4, (float *)out, wk25);
+    return ok ? (size_t)n : 0;
 }
 #define WK_SIZE(on) ((on)*6 + 65536 + (4096*16*2 + 4096*2) + 2*((size_t)(on)+16) + ((size_t)(on)*4 + 8) + 65536*4)
 
@@ -151,6 +167,8 @@ static size_t decompress_wk(const uint8_t *in, size_t clen, uint8_t *out, size_t
 typedef struct entry {
     int kind;                    // 0=XNFS1 1=XNF2 2=XN2G 3=XN27
     int lazy;
+    int no_punch;                // désactive l'éviction/punch après fork avec mmap actif
+    int rdonly;                  // ouvert en lecture seule (fallback logiciel si /proc absent)
     int fdrefs, maprefs;
     uint8_t *xbuf; size_t xsz;
     int memfd;      // fd renvoyé à l'app (pdebug: slot g_tab)
@@ -161,8 +179,14 @@ typedef struct entry {
     uint8_t shift;               // XNF2
     uint8_t *pwritten;           // bitmap : unité résidente dans le memfd
     uint32_t *ring;              // file FIFO des unités résidentes (lazy) -> éviction bornée
+    uint32_t *fcnt;              // compteur de fautes par unité (hot-set LFU, XENO_OS_HOTSET)
+    uint64_t *luse;              // époque du dernier usage par unité (aging-LFU, XENO_OS_HOTSET=2)
+    uint64_t epoch;              // horloge d'accès de l'entrée (aging-LFU)
     uint32_t rcap, rhead, rcnt, win; // capacité, tête (plus ancienne), nb, budget en unités
     uint8_t *wk;                 // workspace (XN2G lazy)
+    uint64_t last_unit;          // dernière unité servie (readahead séquentiel)
+    void    *ntmap;              // mapping partagé du memfd pour stores non-temporaux (XENO_OS_NT)
+    int has_last;
     uint8_t *cc_buf; int64_t cc_unit; // cache dernière unité décodée
 } entry_t;
 
@@ -176,6 +200,7 @@ typedef struct region {
 static entry_t *g_tab[MAX_ENTRIES];
 static region_t *g_regions = NULL;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t g_atfork_once = PTHREAD_ONCE_INIT;
 static struct sigaction g_old_segv, g_old_bus;
 static int g_segv_installed = 0;
 // garde-faute de décodage : les décodeurs du core sont optimisés vitesse, sans vérif de bornes.
@@ -189,6 +214,14 @@ static int (*real_openat64)(int, const char *, int, ...) = NULL;
 static FILE *(*real_fopen)(const char *, const char *) = NULL;
 static FILE *(*real_fopen64)(const char *, const char *) = NULL;
 static ssize_t (*real_read)(int, void *, size_t) = NULL;
+static ssize_t (*real_readv)(int, const struct iovec *, int) = NULL;
+static ssize_t (*real_preadv)(int, const struct iovec *, int, off_t) = NULL;
+static ssize_t (*real_preadv64)(int, const struct iovec *, int, off64_t) = NULL;
+static ssize_t (*real_write)(int, const void *, size_t) = NULL;
+static ssize_t (*real_pwrite)(int, const void *, size_t, off_t) = NULL;
+static ssize_t (*real_pwrite64)(int, const void *, size_t, off64_t) = NULL;
+static int (*real_ftruncate)(int, off_t) = NULL;
+static int (*real_ftruncate64)(int, off64_t) = NULL;
 static FILE *(*real_fdopen)(int, const char *) = NULL;
 static ssize_t (*real_pread64)(int, void *, size_t, off_t) = NULL;
 static int (*real_fileno)(FILE *) = NULL;
@@ -200,23 +233,37 @@ static int (*real_dup)(int) = NULL;
 static int (*real_dup2)(int, int) = NULL;
 static int (*real_dup3)(int, int, int) = NULL;
 static int (*real_fcntl)(int, int, ...) = NULL;
+static int (*real_fcntl64)(int, int, ...) = NULL;
 static int (*real_stat)(const char *, struct stat *) = NULL;
 static int (*real_stat64)(const char *, struct stat64 *) = NULL;
+static int (*real_lstat)(const char *, struct stat *) = NULL;
+static int (*real_lstat64)(const char *, struct stat64 *) = NULL;
 static int (*real_fstatat)(int, const char *, struct stat *, int) = NULL;
 static int (*real_statx)(int, const char *, int, unsigned int, struct statx *) = NULL;
+static int (*real_access)(const char *, int) = NULL;
+static int (*real_faccessat)(int, const char *, int, int) = NULL;
 static ssize_t (*real_splice)(int, loff_t *, int, loff_t *, size_t, unsigned int) = NULL;
 static ssize_t (*real_sendfile)(int, int, off_t *, size_t) = NULL;
 static ssize_t (*real_sendfile64)(int, int, off64_t *, size_t) = NULL;
 static ssize_t (*real_copy_file_range)(int, off64_t *, int, off64_t *, size_t, unsigned int) = NULL;
 
+static void atfork_prepare(void);
+static void atfork_parent(void);
+static void atfork_child(void);
+static void register_atfork(void) { pthread_atfork(atfork_prepare, atfork_parent, atfork_child); }
+
 #define HOOK(f) if(!real_##f) real_##f = dlsym(RTLD_NEXT, #f);
 static void init_hooks(void) {
     HOOK(open) HOOK(open64) HOOK(openat) HOOK(openat64) HOOK(fopen) HOOK(fopen64)
-    HOOK(read) HOOK(pread64) HOOK(fdopen) HOOK(close) HOOK(mmap) HOOK(mmap64) HOOK(munmap)
+    HOOK(read) HOOK(readv) HOOK(preadv) HOOK(preadv64) HOOK(pread64)
+    HOOK(write) HOOK(pwrite) HOOK(pwrite64) HOOK(ftruncate) HOOK(ftruncate64)
+    HOOK(fdopen) HOOK(close) HOOK(mmap) HOOK(mmap64) HOOK(munmap)
     HOOK(fileno)
-    HOOK(dup) HOOK(dup2) HOOK(dup3) HOOK(fcntl)
-    HOOK(stat) HOOK(stat64) HOOK(fstatat) HOOK(statx)
+    HOOK(dup) HOOK(dup2) HOOK(dup3) HOOK(fcntl) HOOK(fcntl64)
+    HOOK(stat) HOOK(stat64) HOOK(lstat) HOOK(lstat64) HOOK(fstatat) HOOK(statx)
+    HOOK(access) HOOK(faccessat)
     HOOK(splice) HOOK(sendfile) HOOK(sendfile64) HOOK(copy_file_range)
+    pthread_once(&g_atfork_once, register_atfork);
 }
 
 static uint64_t lazy_min(void) {
@@ -257,6 +304,38 @@ static inline uint64_t offs_at(const uint8_t *xbuf, size_t base, uint64_t i) {
 }
 static inline ssize_t pw(int fd, const void *buf, size_t n, uint64_t off) {
     return syscall(__NR_pwrite64, fd, buf, n, (off_t)off);
+}
+static int nt_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *s = getenv("XENO_OS_NT"); v = s ? atoi(s) : 0; }
+    return v;
+}
+/* item 5: stores non-temporaux dans un mapping partagé au lieu de pwrite64.
+ * upstream: 1.72x DRAM sur exactement ce pattern. Falsifié si aucun gain wall
+ * dans le sweep paired (xvm-b243, window 8 MiB). */
+static int nt_map_ensure(entry_t *e) {
+    if (e->ntmap) return 1;
+    uint64_t len = (e->orig + 4095u) & ~(uint64_t)4095;
+    void *m = (void *)syscall(__NR_mmap, NULL, (size_t)len, PROT_READ | PROT_WRITE,
+                              MAP_SHARED, e->own_fd, 0);
+    if (m == MAP_FAILED) return 0;
+    e->ntmap = m;
+    return 1;
+}
+static int nt_write(entry_t *e, const uint8_t *buf, size_t n, uint64_t off) {
+    if (!nt_on()) return pw(e->own_fd, buf, n, off) == (ssize_t)n ? 0 : -1;
+    if (!nt_map_ensure(e)) return -1;
+    uint8_t *dst = (uint8_t *)e->ntmap + off;
+    size_t i = 0;
+    if (((uintptr_t)dst & 31u) == 0u) {
+        for (; i + 32u <= n; i += 32u) {
+            __m256i v = _mm256_loadu_si256((const __m256i *)(buf + i));
+            _mm256_stream_si256((__m256i *)(dst + i), v);
+        }
+    }
+    for (; i < n; i++) dst[i] = buf[i];   /* tail non-32B ou dst désaligné: cached */
+    _mm_sfence();
+    return 0;
 }
 static inline void punch(int fd, uint64_t off, uint64_t len) {
     if (len) syscall(__NR_fallocate, fd, FALLOC_FL_PUNCH_HOLE|FALLOC_FL_KEEP_SIZE, (off_t)off, (off_t)len);
@@ -368,7 +447,7 @@ static void guard_unit_pages(entry_t *e, uint64_t u) {
     }
 }
 static void unit_evict(entry_t *e, uint64_t u) {
-    if (!unit_pwritten(e, u)) return;
+    if (e->no_punch || !unit_pwritten(e, u)) return;
     guard_unit_pages(e, u);                  // d'abord rendre l'unité invisible...
     uint64_t s, e2; unit_bounds(e, u, &s, &e2);
     punch(e->own_fd, s, e2 - s);             // ...puis libérer ses octets (exactement)
@@ -376,33 +455,114 @@ static void unit_evict(entry_t *e, uint64_t u) {
     unit_unmark_pwrote(e, u);
     if (e->cc_unit == (int64_t)u) e->cc_unit = -1;
 }
+static int hotset_on(void);
 static int unit_make_resident(entry_t *e, uint64_t u) {
+    if (hotset_on() && !e->fcnt) {
+        e->fcnt = calloc(e->n_units, sizeof(uint32_t));
+        if (hotset_on() == 2) e->luse = calloc(e->n_units, sizeof(uint64_t));
+        if (!e->fcnt || (hotset_on() == 2 && !e->luse)) { free(e->fcnt); free(e->luse); e->fcnt = NULL; e->luse = NULL; }
+        // shortcut: fcnt/luse are never freed - entries live for the process lifetime
+    }
+    if (e->luse) e->luse[u] = ++e->epoch;    // récence rafraîchie même si l'unité est résidente
     if (unit_pwritten(e, u)) return 0;
+    if (e->fcnt) e->fcnt[u]++;
     if (unit_decode(e, u) != 0) return -1;
     uint64_t s, e2; unit_bounds(e, u, &s, &e2);
-    if (pw(e->own_fd, e->cc_buf, (size_t)(e2 - s), s) != (ssize_t)(e2 - s)) return -1;
+    if (nt_write(e, e->cc_buf, (size_t)(e2 - s), s) != 0) return -1;
     unit_mark_pwrote(e, u);
-    if (e->lazy && e->ring) {
+    if (e->lazy && e->ring && !e->no_punch) {
         if (e->rcnt == e->rcap) { unit_evict(e, e->ring[e->rhead]); e->rhead = (e->rhead + 1) % e->rcap; e->rcnt--; }
         e->ring[(e->rhead + e->rcnt) % e->rcap] = (uint32_t)u; e->rcnt++;
     }
     return 0;
 }
 // évince les plus anciennes au-delà du budget, sans toucher aux unités épinglées [p0, p1]
+// Hot-set : XENO_OS_HOTSET=1 évince l'unité la moins fautée (LFU) ; =2 évince le plus petit
+// score fcnt * gamma^(epoch - luse) (aging-LFU). Mesuré : docs/SPEED_REPORT_2026-12-20.md.
+static int hotset_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *s = getenv("XENO_OS_HOTSET"); v = s ? atoi(s) : 0; }
+    return v;
+}
+// XENO_OS_HOT_GAMMA : décroissance de l'aging-LFU (défaut 0.85 ; <=0 ou >1 -> défaut)
+static double hot_gamma(void) {
+    static double g = -1.0;
+    if (g < 0.0) {
+        const char *s = getenv("XENO_OS_HOT_GAMMA");
+        g = s ? strtod(s, NULL) : 0.85;
+        if (!(g > 0.0 && g <= 1.0)) g = 0.85;   // NaN inclus
+    }
+    return g;
+}
+static double hot_score(entry_t *e, uint64_t v) {
+    double age = (e->epoch >= e->luse[v]) ? (double)(e->epoch - e->luse[v]) : 0.0;
+    return (double)e->fcnt[v] * pow(hot_gamma(), age);
+}
 static void evict_excess(entry_t *e, uint64_t p0, uint64_t p1) {
-    if (!e->lazy || !e->ring) return;
+    if (!e->lazy || !e->ring || e->no_punch) return;
     while (e->rcnt > e->win) {
         uint64_t u = e->ring[e->rhead];
         if (u >= p0 && u <= p1) break;       // les épinglées sont les plus récentes : stop
+        int hs = hotset_on();
+        if (hs == 2 && e->fcnt && e->luse) {
+            // victime = plus petit score aging-LFU (égalité : la plus ancienne)
+            uint32_t bi = 0;
+            double bs = hot_score(e, u);
+            for (uint32_t i = 1; i < e->rcnt; i++) {
+                uint64_t v = e->ring[(e->rhead + i) % e->rcap];
+                if (v >= p0 && v <= p1) continue;
+                double sc = hot_score(e, v);
+                if (sc < bs) { bs = sc; bi = i; }
+            }
+            if (bi) {
+                uint32_t tmp = e->ring[e->rhead];
+                e->ring[e->rhead] = e->ring[(e->rhead + bi) % e->rcap];
+                e->ring[(e->rhead + bi) % e->rcap] = tmp;
+            }
+            u = e->ring[e->rhead];
+        } else if (hs && e->fcnt) {
+            // victime = résidente la moins fautée (égalité : la plus ancienne)
+            uint32_t bi = 0, bf = e->fcnt[u];
+            for (uint32_t i = 1; i < e->rcnt; i++) {
+                uint64_t v = e->ring[(e->rhead + i) % e->rcap];
+                if (v >= p0 && v <= p1) continue;
+                if (e->fcnt[v] < bf) { bf = e->fcnt[v]; bi = i; }
+            }
+            if (bi) {
+                uint32_t tmp = e->ring[e->rhead];
+                e->ring[e->rhead] = e->ring[(e->rhead + bi) % e->rcap];
+                e->ring[(e->rhead + bi) % e->rcap] = tmp;
+            }
+            u = e->ring[e->rhead];
+        }
         unit_evict(e, u);
         e->rhead = (e->rhead + 1) % e->rcap; e->rcnt--;
     }
 }
 // rend résidentes les unités couvrant [off, off+n) puis applique le budget. 0 ok, -1 corrompu
+// Readahead séquentiel : XENO_OS_RA_UNITS=N (défaut 0 = off) décode N unités de plus quand
+// l'accès continue l'unité précédente. Mesuré : docs/SPEED_REPORT_2026-12-20.md.
+static int ra_units(void) {
+    static int ra = -1;
+    if (ra < 0) { const char *v = getenv("XENO_OS_RA_UNITS"); ra = v ? atoi(v) : 0; if (ra < 0) ra = 0; if (ra > 64) ra = 64; }
+    return ra;
+}
+static uint64_t ra_extend(entry_t *e, uint64_t u0, uint64_t u1) {
+    const int ra = ra_units();
+    if (ra > 0 && e->has_last && u0 == e->last_unit + 1) {
+        uint64_t hi = u1 + (uint64_t)ra;
+        if (hi >= e->n_units) hi = e->n_units - 1;
+        u1 = hi;
+    }
+    e->last_unit = u1;
+    e->has_last = 1;
+    return u1;
+}
 static int entry_ensure(entry_t *e, uint64_t off, size_t n) {
     if (off >= e->orig || n == 0) return 0;
     if ((uint64_t)n > e->orig - off) n = (size_t)(e->orig - off);
     uint64_t u0 = unit_of(e, off), u1 = unit_of(e, off + n - 1);
+    u1 = ra_extend(e, u0, u1);
     int rc = 0;
     for (uint64_t u = u0; u <= u1; u++) if (unit_make_resident(e, u) != 0) { rc = -1; break; }
     evict_excess(e, u0, u1);
@@ -463,10 +623,11 @@ static void lazy_segv(int sig, siginfo_t *si, void *uctx) {
     if (ps < r->voff) ps = r->voff;
     if (pe > r->voff + rlen) pe = r->voff + ((rlen + PAGE-1) & ~(uint64_t)(PAGE-1));
     uint64_t ua = unit_of(e, ps), ub = unit_of(e, (pe < e->orig ? pe : e->orig) - 1);
+    const uint64_t ra_hi = ra_extend(e, ua, ub);   // readahead : décoder en plus, sans mprotect
     int ok = 1;
-    for (uint64_t u = ua; u <= ub; u++) if (unit_make_resident(e, u) != 0) { ok = 0; break; }
+    for (uint64_t u = ua; u <= ra_hi; u++) if (unit_make_resident(e, u) != 0) { ok = 0; break; }
     if (ok) {
-        evict_excess(e, ua, ub);              // ne peut re-garder aucune page de [ps, pe)
+        evict_excess(e, ua, ra_hi);           // ne peut re-garder aucune page de [ps, pe)
         syscall(__NR_mprotect, r->start + (ps - r->voff), (size_t)(pe - ps), PROT_READ);
         pthread_mutex_unlock(&g_lock);
         return;
@@ -480,22 +641,105 @@ static void lazy_segv(int sig, siginfo_t *si, void *uctx) {
 
 // ------------------------------------------------------------------ table fd
 static entry_t *tab_find(int fd) { return (fd >= 0 && fd < MAX_ENTRIES) ? g_tab[fd] : NULL; }
-static void tab_set(int fd, entry_t *e) {
-    if (fd < 0 || fd >= MAX_ENTRIES) return;
-    if (g_tab[fd] && g_tab[fd] != e) { g_tab[fd]->fdrefs--; }
-    g_tab[fd] = e;
-    if (e) e->fdrefs++;
+static void entry_release_resources(entry_t *e) {
+    if (e->ntmap) {
+        uint64_t len = (e->orig + 4095u) & ~(uint64_t)4095;
+        real_munmap(e->ntmap, (size_t)len);
+        e->ntmap = NULL;
+    }
+    if (e->xbuf) real_munmap(e->xbuf, e->xsz);
+    if (e->own_fd >= 0 && e->own_fd != e->memfd) real_close(e->own_fd); // le memfd "app" est fermé par l'app elle-même
+    free(e->wk); free(e->cc_buf); free(e->pwritten); free(e->ring);
+    free(e->fcnt); free(e->luse);
+    // purge des régions restantes (sécurité)
+    region_t **pp = &g_regions;
+    while (*pp) { if ((*pp)->e == e) { region_t *d = *pp; *pp = d->next; free(d); } else pp = &(*pp)->next; }
+    free(e);
 }
 static void entry_free_if_dead(entry_t *e) {
-    if (e->fdrefs == 0 && e->maprefs == 0) {
-        if (e->xbuf) real_munmap(e->xbuf, e->xsz);
-        if (e->own_fd >= 0 && e->own_fd != e->memfd) real_close(e->own_fd); // le memfd "app" est fermé par l'app elle-même
-        free(e->wk); free(e->cc_buf); free(e->pwritten); free(e->ring);
-        // purge des régions restantes (sécurité)
-        region_t **pp = &g_regions;
-        while (*pp) { if ((*pp)->e == e) { region_t *d = *pp; *pp = d->next; free(d); } else pp = &(*pp)->next; }
-        free(e);
+    if (e->fdrefs == 0 && e->maprefs == 0) entry_release_resources(e);
+}
+static void tab_set(int fd, entry_t *e) {
+    if (fd < 0 || fd >= MAX_ENTRIES) return;
+    entry_t *old = g_tab[fd];
+    g_tab[fd] = e;
+    if (e) e->fdrefs++;
+    if (old && old != e) {
+        old->fdrefs--;
+        entry_free_if_dead(old);
     }
+}
+
+// ----------------------------------------------------------- gestion fork()
+static int ptr_seen(entry_t **seen, int nseen, entry_t *e) {
+    for (int i = 0; i < nseen; i++) if (seen[i] == e) return 1;
+    return 0;
+}
+static void atfork_prepare(void) {
+    pthread_mutex_lock(&g_lock);
+    entry_t *seen[MAX_ENTRIES]; int nseen = 0;
+    for (int fd = 0; fd < MAX_ENTRIES; fd++) {
+        entry_t *e = g_tab[fd];
+        if (!e || !e->lazy || ptr_seen(seen, nseen, e)) continue;
+        seen[nseen++] = e;
+        if (e->maprefs > 0) e->no_punch = 1; // mappings partagés : éviction interdite après fork
+    }
+    for (region_t *r = g_regions; r; r = r->next) {
+        if (r->e && r->e->lazy) r->e->no_punch = 1;
+    }
+}
+static void atfork_parent(void) {
+    pthread_mutex_unlock(&g_lock);
+}
+static void atfork_child(void) {
+    pthread_mutex_unlock(&g_lock);
+    entry_t *seen[MAX_ENTRIES]; int nseen = 0;
+    for (int fd = 0; fd < MAX_ENTRIES; fd++) {
+        entry_t *e = g_tab[fd];
+        if (!e || !e->lazy || e->no_punch || e->maprefs > 0 || ptr_seen(seen, nseen, e)) continue;
+        seen[nseen++] = e;
+        // Isole le memfd de l'enfant afin que FALLOC_FL_PUNCH_HOLE dans un processus
+        // ne troue jamais silencieusement les unités résidentes de l'autre.
+        int new_own = (int)syscall(__NR_memfd_create, "xeno_vfs", MFD_CLOEXEC);
+        if (new_own < 0 || syscall(__NR_ftruncate, new_own, (off_t)e->orig) != 0) {
+            if (new_own >= 0) syscall(__NR_close, new_own);
+            e->no_punch = 1;
+            continue;
+        }
+        char pbuf[64];
+        snprintf(pbuf, sizeof pbuf, "/proc/self/fd/%d", new_own);
+        int new_ro = (int)syscall(__NR_openat, AT_FDCWD, pbuf, O_RDONLY | O_CLOEXEC);
+        int src_fd = (new_ro >= 0) ? new_ro : new_own;
+        int old_own_in_tab = 0;
+        for (int j = 0; j < MAX_ENTRIES; j++) {
+            if (g_tab[j] != e) continue;
+            if (j == e->own_fd) old_own_in_tab = 1;
+            off_t pos = (off_t)syscall(__NR_lseek, j, 0, SEEK_CUR);
+            int fdfl = (int)syscall(__NR_fcntl, j, F_GETFD, 0);
+            int dflags = (fdfl >= 0 && (fdfl & FD_CLOEXEC)) ? O_CLOEXEC : 0;
+            syscall(__NR_dup3, src_fd, j, dflags);
+            if (pos > 0) syscall(__NR_lseek, j, pos, SEEK_SET);
+        }
+        if (new_ro >= 0) syscall(__NR_close, new_ro);
+        if (e->ntmap) {
+            uint64_t len = (e->orig + 4095u) & ~(uint64_t)4095;
+            syscall(__NR_munmap, e->ntmap, (size_t)len);
+            e->ntmap = NULL;
+        }
+        if (e->own_fd >= 0 && !old_own_in_tab) syscall(__NR_close, e->own_fd);
+        e->own_fd = new_own;
+        if (e->pwritten) memset(e->pwritten, 0, (size_t)(e->n_units / 8) + 1);
+        e->rhead = 0; e->rcnt = 0; e->cc_unit = -1; e->has_last = 0;
+        if (e->kind == 1 && e->shift == 1) pw(e->own_fd, e->xbuf + 24 + e->n_units * 8, 1, 0);
+    }
+}
+
+static int fmt_xeno_path(const char *path, char *out, size_t cap) {
+    if (!path || !path[0]) return 0;
+    size_t plen = strlen(path);
+    if (plen >= 5 && !strcmp(path + plen - 5, ".xeno")) return 0;
+    int n = snprintf(out, cap, "%s.xeno", path);
+    return (n > 0 && (size_t)n < cap);
 }
 
 // ------------------------------------------------- création d'entrée depuis .xeno
@@ -506,7 +750,7 @@ static uint8_t *slurp_xeno(const char *xpath, size_t *xsz) {
     int fd = (int)syscall(__NR_openat, AT_FDCWD, xpath, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return NULL;
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size < 20) { real_close(fd); return NULL; }
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 20) { real_close(fd); return NULL; }
     void *b = real_mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
     real_close(fd);
     if (b == MAP_FAILED) return NULL;
@@ -514,12 +758,12 @@ static uint8_t *slurp_xeno(const char *xpath, size_t *xsz) {
 }
 // lit seulement la taille virtuelle (pour stat)
 static uint64_t xeno_orig_size(const char *path) {
-    if (!path || !path[0]) return 0;       // statx(fd, NULL|"") : sonde Rust std / AT_EMPTY_PATH
-    size_t plen = strlen(path);
-    if (plen >= 5 && !strcmp(path + plen - 5, ".xeno")) return 0;
-    char xpath[1024]; snprintf(xpath, sizeof xpath, "%s.xeno", path);
+    char xpath[1024];
+    if (!fmt_xeno_path(path, xpath, sizeof xpath)) return 0; // statx(fd, NULL|"") : sonde Rust std / AT_EMPTY_PATH
     int fd = (int)syscall(__NR_openat, AT_FDCWD, xpath, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { real_close(fd); return 0; }
     uint8_t b[24]; ssize_t r = syscall(__NR_pread64, fd, b, sizeof b, (off_t)0); // en-tête seulement
     real_close(fd);
     if (r < 13) return 0;
@@ -534,15 +778,14 @@ static uint64_t xeno_orig_size(const char *path) {
 
 // crée l'entrée + memfd (lazy : sans décodage ; eager : décodage complet). retourne fd memfd ou -1
 static void install_fault_handler(void);
-static int open_xeno(const char *path) {
-    if (!path || !path[0]) return -1;
-    size_t plen = strlen(path);
-    if (plen > 900 || (plen >= 5 && !strcmp(path + plen - 5, ".xeno"))) return -1;
-    char xpath[1024]; snprintf(xpath, sizeof xpath, "%s.xeno", path);
+static int open_xeno(const char *path, int oflags) {
+    char xpath[1024];
+    if (!fmt_xeno_path(path, xpath, sizeof xpath)) return -1;
     size_t xsz; uint8_t *xbuf = slurp_xeno(xpath, &xsz);
     if (!xbuf) return -1;
 
     entry_t *e = calloc(1, sizeof *e);
+    if (!e) { real_munmap(xbuf, xsz); return -ENOMEM; }
     e->memfd = -1; e->own_fd = -1; e->cc_unit = -1;
     int ok = 0;
     if (!memcmp(xbuf, XENO_MAGIC_V2, 4) && xsz >= 24) {
@@ -552,7 +795,7 @@ static int open_xeno(const char *path) {
         size_t tab = 24 + (size_t)nblk*8;
         // (orig - shift) doit être pair : un octet de queue isolé n'est pas représentable en XNF2
         // (anciens packers : dernier octet perdu) -> conteneur refusé (EIO) plutôt qu'une donnée fausse
-        if (ver == 2 && shift <= 1 && nblk > 0 && nblk <= xsz / 8 && xsz >= tab + 1 &&
+        if (ver == 2 && shift <= 1 && nblk > 0 && nblk <= (xsz - 24) / 8 && xsz >= tab + 1 &&
             ((e->orig - shift) & 1) == 0 &&
             e->orig > shift + (nblk-1)*V7_BLK_BYTES && e->orig <= shift + nblk*V7_BLK_BYTES &&
             e->orig <= XNFS_MAX_ORIG) {
@@ -562,6 +805,7 @@ static int open_xeno(const char *path) {
         uint32_t chunk, nchk; memcpy(&chunk, xbuf+12, 4); memcpy(&nchk, xbuf+16, 4);
         memcpy(&e->orig, xbuf+4, 8);
         if (chunk >= 4096 && chunk <= (64u<<20) && nchk > 0 &&
+            (uint64_t)nchk <= (xsz - 20) / 8 &&
             e->orig > (uint64_t)(nchk-1)*chunk && e->orig <= (uint64_t)nchk*chunk &&
             e->orig <= XNFS_MAX_ORIG) {
             e->kind = 2; e->n_units = nchk; e->unit_bytes = chunk; ok = 1;
@@ -569,7 +813,8 @@ static int open_xeno(const char *path) {
     } else if (!memcmp(xbuf, XENO_MAGIC_V1, 4) && xsz >= 20) {
         uint64_t nblk; memcpy(&nblk, xbuf+12, 8);
         memcpy(&e->orig, xbuf+4, 8);
-        if (e->orig % V7_BLK_BYTES == 0 && nblk == e->orig / V7_BLK_BYTES && e->orig <= XNFS_MAX_ORIG) {
+        if (e->orig % V7_BLK_BYTES == 0 && nblk == e->orig / V7_BLK_BYTES &&
+            nblk <= (xsz - 20) / 8 && e->orig <= XNFS_MAX_ORIG) {
             e->kind = 0; e->n_units = nblk; e->unit_bytes = V7_BLK_BYTES; ok = 1;
         }
     } else if (!memcmp(xbuf, "XN27", 4) && xsz >= 13) {
@@ -585,13 +830,25 @@ static int open_xeno(const char *path) {
 
     e->lazy = lazy_wanted() && (e->kind == 1 || e->kind == 2) && e->orig >= lazy_min();
     e->xbuf = xbuf; e->xsz = xsz;
-    e->memfd = syscall(__NR_memfd_create, "xeno_vfs", 0);
-    if (e->memfd < 0 || syscall(__NR_ftruncate, e->memfd, (off_t)e->orig) != 0) {
-        if (e->memfd >= 0) real_close(e->memfd);
+    e->own_fd = (int)syscall(__NR_memfd_create, "xeno_vfs", MFD_CLOEXEC);
+    if (e->own_fd < 0 || syscall(__NR_ftruncate, e->own_fd, (off_t)e->orig) != 0) {
+        if (e->own_fd >= 0) real_close(e->own_fd);
         real_munmap(xbuf, xsz); free(e); return -1;
     }
-    e->own_fd = (int)syscall(__NR_dup, e->memfd); // fd interne : pw/punch décorrélés des fds app (dup2+close)
-    if (e->own_fd < 0) e->own_fd = e->memfd;
+    // Rouvrir le memfd en O_RDONLY réel pour l'appelant (O_CLOEXEC préservé).
+    {
+        char pbuf[64];
+        snprintf(pbuf, sizeof pbuf, "/proc/self/fd/%d", e->own_fd);
+        int clo = (oflags & O_CLOEXEC) ? O_CLOEXEC : 0;
+        e->memfd = (int)syscall(__NR_openat, AT_FDCWD, pbuf, O_RDONLY | clo);
+        if (e->memfd < 0) {
+            // fallback si /proc absent : dupliquer avec ou sans FD_CLOEXEC + refus logiciel des écritures
+            int dup_cmd = clo ? F_DUPFD_CLOEXEC : F_DUPFD;
+            e->memfd = (int)syscall(__NR_fcntl, e->own_fd, dup_cmd, 0);
+            if (e->memfd < 0) e->memfd = e->own_fd;
+        }
+        e->rdonly = 1;
+    }
     install_fault_handler(); // garde-faute actif avant tout décodage
 
     if (e->lazy) {
@@ -610,6 +867,7 @@ static int open_xeno(const char *path) {
         // eager : décodage complet
         if (e->kind == 3) {
             uint8_t *tmp = malloc((size_t)e->orig + 64);
+            if (!tmp) goto fail;
             volatile size_t got = 0;
             { sigjmp_buf jb; sigjmp_buf *volatile prev = tl_guard;
               if (sigsetjmp(jb, 0) == 0) { tl_guard = &jb; got = xeno_decompress_auto(xbuf, xsz, tmp); }
@@ -665,8 +923,9 @@ static int open_xeno(const char *path) {
     }
     goto done;
 fail:
-    if (e->own_fd >= 0 && e->own_fd != e->memfd) real_close(e->own_fd);
-    real_close(e->memfd); real_munmap(xbuf, xsz); free(e->wk); free(e->cc_buf); free(e->pwritten); free(e->ring); free(e);
+    if (e->memfd >= 0) real_close(e->memfd);
+    e->memfd = -1;
+    entry_release_resources(e);
     return -EIO; // conteneur présent mais corrompu : EIO, pas ENOENT
 done:
     pthread_mutex_lock(&g_lock);
@@ -675,16 +934,24 @@ done:
         g_tab[e->memfd] = e; e->fdrefs = 1; registered = 1;
     }
     pthread_mutex_unlock(&g_lock);
-    if (!registered && e->lazy) { // fd hors table (rare) : plus de hook possible -> matérialisation complète
-        if (materialize_all(e) != 0) { real_close(e->memfd); return -EIO; }
+    if (!registered) { // fd hors table (rare) : matérialiser et libérer l'entrée + own_fd (zéro fuite)
+        int ret_fd = e->memfd;
+        if (e->lazy && materialize_all(e) != 0) {
+            real_close(ret_fd);
+            entry_release_resources(e);
+            return -EIO;
+        }
+        entry_release_resources(e);
+        return ret_fd;
     }
     return e->memfd;
 }
 
-// fallback commun des hooks open : conteneur valide -> fd ; corrompu -> EIO ; absent -> errno d'origine
-static int open_fallback(int fd, const char *p) {
+// fallback commun des hooks open : strictement sur ENOENT (évite le bypass EACCES/EISDIR/EMFILE)
+static int open_fallback(int fd, const char *p, int oflags) {
     int se = errno;
-    int x = open_xeno(p);
+    if (se != ENOENT) { errno = se; return fd; }
+    int x = open_xeno(p, oflags);
     if (x >= 0) return x;
     errno = (x == -EIO) ? EIO : se;
     return fd;
@@ -706,28 +973,30 @@ int open(const char *p, int f, ...) {
     init_hooks(); mode_t m = 0;
     if (f & O_CREAT) { va_list a; va_start(a, f); m = (mode_t)va_arg(a, int); va_end(a); }
     int fd = (f & O_CREAT) ? real_open(p, f, m) : real_open(p, f);
-    if (fd < 0 && (f & O_ACCMODE) == O_RDONLY) return open_fallback(fd, p);
+    if (fd < 0 && (f & O_ACCMODE) == O_RDONLY) return open_fallback(fd, p, f);
     return fd;
 }
 int open64(const char *p, int f, ...) {
     init_hooks(); mode_t m = 0;
     if (f & O_CREAT) { va_list a; va_start(a, f); m = (mode_t)va_arg(a, int); va_end(a); }
-    int fd = real_open(p, f, m); // open64 == open sur x86_64 glibc
-    if (fd < 0 && (f & O_ACCMODE) == O_RDONLY) return open_fallback(fd, p);
+    int (*fn)(const char *, int, ...) = real_open64 ? real_open64 : real_open;
+    int fd = (f & O_CREAT) ? fn(p, f, m) : fn(p, f);
+    if (fd < 0 && (f & O_ACCMODE) == O_RDONLY) return open_fallback(fd, p, f);
     return fd;
 }
 int openat(int d, const char *p, int f, ...) {
     init_hooks(); mode_t m = 0;
     if (f & O_CREAT) { va_list a; va_start(a, f); m = (mode_t)va_arg(a, int); va_end(a); }
     int fd = (f & O_CREAT) ? real_openat(d, p, f, m) : real_openat(d, p, f);
-    if (fd < 0 && (f & O_ACCMODE) == O_RDONLY) { char ab[1024]; return open_fallback(fd, hook_path(d, p, ab, sizeof ab)); }
+    if (fd < 0 && (f & O_ACCMODE) == O_RDONLY) { char ab[1024]; return open_fallback(fd, hook_path(d, p, ab, sizeof ab), f); }
     return fd;
 }
 int openat64(int d, const char *p, int f, ...) {
     init_hooks(); mode_t m = 0;
     if (f & O_CREAT) { va_list a; va_start(a, f); m = (mode_t)va_arg(a, int); va_end(a); }
-    int fd = (f & O_CREAT) ? real_openat(d, p, f, m) : real_openat(d, p, f);
-    if (fd < 0 && (f & O_ACCMODE) == O_RDONLY) { char ab[1024]; return open_fallback(fd, hook_path(d, p, ab, sizeof ab)); }
+    int (*fn)(int, const char *, int, ...) = real_openat64 ? real_openat64 : real_openat;
+    int fd = (f & O_CREAT) ? fn(d, p, f, m) : fn(d, p, f);
+    if (fd < 0 && (f & O_ACCMODE) == O_RDONLY) { char ab[1024]; return open_fallback(fd, hook_path(d, p, ab, sizeof ab), f); }
     return fd;
 }
 // ---- stdio sur fichier lazy : glibc lit via __read interne (non interposable) -> on fournit un
@@ -798,8 +1067,9 @@ FILE *fdopen(int fd, const char *m) {
 FILE *fopen(const char *p, const char *m) {
     init_hooks();
     FILE *fp = real_fopen(p, m);
-    if (!fp && m && m[0] == 'r') {
-        int x = open_fallback(-1, p);
+    if (!fp && errno == ENOENT && m && m[0] == 'r') {
+        int oflags = O_RDONLY | (strchr(m, 'e') ? O_CLOEXEC : 0);
+        int x = open_fallback(-1, p, oflags);
         if (x >= 0) { fp = lazy_stream(x, m); if (!fp) fp = real_fdopen(x, m); if (!fp) close(x); }
     }
     return fp;
@@ -823,6 +1093,73 @@ ssize_t pread64(int fd, void *buf, size_t n, off_t off) {
     return lazy_pread(e, fd, buf, n, (uint64_t)off);
 }
 ssize_t pread(int fd, void *buf, size_t n, off_t off) { return pread64(fd, buf, n, off); }
+static ssize_t lazy_readv(entry_t *e, int fd, const struct iovec *iov, int iovcnt, int64_t *poff) {
+    if (iovcnt < 0) { errno = EINVAL; return -1; }
+    if (iovcnt == 0) return 0;
+    int64_t cur = poff ? *poff : (int64_t)syscall(__NR_lseek, fd, 0, SEEK_CUR);
+    if (cur < 0) { errno = EINVAL; return -1; }
+    ssize_t total = 0;
+    for (int i = 0; i < iovcnt; i++) {
+        if (iov[i].iov_len == 0) continue;
+        if ((uint64_t)cur >= e->orig) break;
+        ssize_t r = lazy_pread(e, fd, iov[i].iov_base, iov[i].iov_len, (uint64_t)cur);
+        if (r < 0) return total > 0 ? total : -1;
+        total += r;
+        cur += r;
+        if ((size_t)r < iov[i].iov_len) break;
+    }
+    if (!poff && total > 0) syscall(__NR_lseek, fd, (off_t)cur, SEEK_SET);
+    return total;
+}
+ssize_t readv(int fd, const struct iovec *iov, int iovcnt) {
+    init_hooks();
+    entry_t *e = tab_find(fd);
+    if (e && e->lazy) return lazy_readv(e, fd, iov, iovcnt, NULL);
+    return real_readv ? real_readv(fd, iov, iovcnt) : syscall(__NR_readv, fd, iov, iovcnt);
+}
+ssize_t preadv64(int fd, const struct iovec *iov, int iovcnt, off64_t off) {
+    init_hooks();
+    entry_t *e = tab_find(fd);
+    if (e && e->lazy && off >= 0) { int64_t o = (int64_t)off; return lazy_readv(e, fd, iov, iovcnt, &o); }
+    return real_preadv64 ? real_preadv64(fd, iov, iovcnt, off) : syscall(__NR_preadv, fd, iov, iovcnt, off);
+}
+ssize_t preadv(int fd, const struct iovec *iov, int iovcnt, off_t off) {
+    init_hooks();
+    entry_t *e = tab_find(fd);
+    if (e && e->lazy && off >= 0) { int64_t o = (int64_t)off; return lazy_readv(e, fd, iov, iovcnt, &o); }
+    return real_preadv ? real_preadv(fd, iov, iovcnt, off) : syscall(__NR_preadv, fd, iov, iovcnt, off);
+}
+// Défense en profondeur si /proc/self/fd était indisponible lors de la réouverture O_RDONLY
+ssize_t write(int fd, const void *buf, size_t n) {
+    init_hooks();
+    entry_t *e = tab_find(fd);
+    if (e && e->rdonly) { errno = EBADF; return -1; }
+    return real_write ? real_write(fd, buf, n) : syscall(__NR_write, fd, buf, n);
+}
+ssize_t pwrite(int fd, const void *buf, size_t n, off_t off) {
+    init_hooks();
+    entry_t *e = tab_find(fd);
+    if (e && e->rdonly) { errno = EBADF; return -1; }
+    return real_pwrite ? real_pwrite(fd, buf, n, off) : syscall(__NR_pwrite64, fd, buf, n, off);
+}
+ssize_t pwrite64(int fd, const void *buf, size_t n, off64_t off) {
+    init_hooks();
+    entry_t *e = tab_find(fd);
+    if (e && e->rdonly) { errno = EBADF; return -1; }
+    return real_pwrite64 ? real_pwrite64(fd, buf, n, off) : syscall(__NR_pwrite64, fd, buf, n, off);
+}
+int ftruncate(int fd, off_t len) {
+    init_hooks();
+    entry_t *e = tab_find(fd);
+    if (e && e->rdonly) { errno = EINVAL; return -1; }
+    return real_ftruncate ? real_ftruncate(fd, len) : (int)syscall(__NR_ftruncate, fd, len);
+}
+int ftruncate64(int fd, off64_t len) {
+    init_hooks();
+    entry_t *e = tab_find(fd);
+    if (e && e->rdonly) { errno = EINVAL; return -1; }
+    return real_ftruncate64 ? real_ftruncate64(fd, len) : (int)syscall(__NR_ftruncate, fd, len);
+}
 // Copies côté noyau depuis un fd lazy (uutils cat -> splice, GNU cat -> copy_file_range,
 // serveurs -> sendfile) : le noyau lirait directement les trous non décodés du memfd.
 // Émulation : décodage par lazy_pread puis write/pwrite vers la destination.
@@ -890,8 +1227,7 @@ ssize_t __read_chk(int fd, void *buf, size_t n, size_t buflen) {
 int close(int fd) {
     init_hooks();
     pthread_mutex_lock(&g_lock);
-    entry_t *e = tab_find(fd);
-    if (e) { tab_set(fd, NULL); entry_free_if_dead(e); }
+    if (tab_find(fd)) tab_set(fd, NULL); // tab_set calls entry_free_if_dead on the displaced entry
     pthread_mutex_unlock(&g_lock);
     return real_close(fd);
 }
@@ -913,21 +1249,54 @@ int dup3(int oldfd, int newfd, int flags) {
     if (r >= 0) { pthread_mutex_lock(&g_lock); tab_set(r, tab_find(oldfd)); pthread_mutex_unlock(&g_lock); }
     return r;
 }
-int fcntl(int fd, int cmd, ...) {
-    init_hooks();
-    long arg = 0; int has_arg = 0;
-    if (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC || cmd == F_SETFD || cmd == F_SETFL ||
-        cmd == F_SETOWN || cmd == F_SETSIG || cmd == F_SETLEASE || cmd == F_NOTIFY ||
-        cmd == F_SETPIPE_SZ || cmd == F_ADD_SEALS || cmd == F_GETFD || cmd == F_GETFL ||
-        cmd == F_GETLK || cmd == F_SETLK || cmd == F_SETLKW) { va_list a; va_start(a, cmd); arg = va_arg(a, long); va_end(a); has_arg = 1; }
+static int fcntl_common(int (*fn)(int, int, ...), int fd, int cmd, long arg, int kind) {
     int r;
-    if (has_arg && !(cmd == F_GETFD || cmd == F_GETFL)) r = real_fcntl(fd, cmd, (int)arg);
-    else if (has_arg) r = real_fcntl(fd, cmd);
-    else r = real_fcntl(fd, cmd);
+    if (kind == 2) r = fn(fd, cmd, (void *)arg);      // pointer-taking cmd (struct flock *, ...)
+    else if (kind == 1) r = fn(fd, cmd, (int)arg);    // int-taking cmd
+    else r = fn(fd, cmd);                             // no arg
     if ((cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC) && r >= 0) {
         pthread_mutex_lock(&g_lock); tab_set(r, tab_find(fd)); pthread_mutex_unlock(&g_lock);
     }
     return r;
+}
+static int fcntl_arg_kind(int cmd) {
+    switch (cmd) {
+    case F_DUPFD: case F_DUPFD_CLOEXEC: case F_SETFD: case F_SETFL:
+    case F_SETOWN: case F_SETSIG: case F_SETLEASE: case F_NOTIFY:
+    case F_SETPIPE_SZ: case F_ADD_SEALS:
+        return 1;
+    case F_GETLK: case F_SETLK: case F_SETLKW:
+#ifdef F_OFD_GETLK
+    case F_OFD_GETLK: case F_OFD_SETLK: case F_OFD_SETLKW:
+#endif
+#ifdef F_GETOWN_EX
+    case F_GETOWN_EX: case F_SETOWN_EX:
+#endif
+#ifdef F_GETOWNER_UIDS
+    case F_GETOWNER_UIDS:
+#endif
+#if defined(F_GETLK64) && (F_GETLK64 != F_GETLK)
+    case F_GETLK64: case F_SETLK64: case F_SETLKW64:
+#endif
+        return 2;
+    default:
+        return 0;
+    }
+}
+int fcntl(int fd, int cmd, ...) {
+    init_hooks();
+    int kind = fcntl_arg_kind(cmd);
+    long arg = 0;
+    if (kind) { va_list a; va_start(a, cmd); arg = (kind == 2) ? (long)va_arg(a, void *) : (long)va_arg(a, int); va_end(a); }
+    return fcntl_common(real_fcntl, fd, cmd, arg, kind);
+}
+int fcntl64(int fd, int cmd, ...) {
+    init_hooks();
+    int (*fn)(int, int, ...) = real_fcntl64 ? real_fcntl64 : real_fcntl;
+    int kind = fcntl_arg_kind(cmd);
+    long arg = 0;
+    if (kind) { va_list a; va_start(a, cmd); arg = (kind == 2) ? (long)va_arg(a, void *) : (long)va_arg(a, int); va_end(a); }
+    return fcntl_common(fn, fd, cmd, arg, kind);
 }
 
 // ------------------------------------------------------------------ hooks mmap
@@ -967,13 +1336,24 @@ static void *mmap_common(void *a, size_t len, int prot, int flags, int fd, off_t
     }
     return p;
 }
+// Huge pages sur la fenêtre (XENO_OS_THP=1, défaut off) : une faute de 2 MiB couvre
+// 512 unités au lieu d'une. Mesuré : docs/SPEED_REPORT_2026-12-20.md.
+static int thp_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *s = getenv("XENO_OS_THP"); v = s ? atoi(s) : 0; }
+    return v;
+}
 void *mmap(void *a, size_t len, int prot, int flags, int fd, off_t off) {
     init_hooks();
-    return mmap_common(a, len, prot, flags, fd, off);
+    void *p = mmap_common(a, len, prot, flags, fd, off);
+    if (p != MAP_FAILED && p && thp_on()) syscall(__NR_madvise, p, len, MADV_HUGEPAGE);
+    return p;
 }
 void *mmap64(void *a, size_t len, int prot, int flags, int fd, off64_t off) {
     init_hooks();
-    return mmap_common(a, len, prot, flags, fd, (off_t)off);
+    void *p = mmap_common(a, len, prot, flags, fd, (off_t)off);
+    if (p != MAP_FAILED && p && thp_on()) syscall(__NR_madvise, p, len, MADV_HUGEPAGE);
+    return p;
 }
 int munmap(void *a, size_t len) {
     init_hooks();
@@ -985,9 +1365,14 @@ int munmap(void *a, size_t len) {
         if (r->end <= s || r->start >= t) { pp = &r->next; continue; }
         if (r->start < s && r->end > t) { // split milieu
             region_t *r2 = malloc(sizeof *r2);
-            r2->start = t; r2->end = r->end; r2->voff = r->voff + (t - r->start); r2->e = r->e;
-            r2->next = r->next; r->end = s; r->next = r2;
-            pp = &r2->next; continue;
+            if (r2) {
+                r2->start = t; r2->end = r->end; r2->voff = r->voff + (t - r->start); r2->e = r->e;
+                r2->next = r->next; r->end = s; r->next = r2;
+                r->e->maprefs++; // deuxième région : incrémente maprefs (sinon UAF/SIGSEGV)
+                pp = &r2->next; continue;
+            }
+            // En cas d'OOM, on conserve au moins la partie basse ; pas d'UAF.
+            r->end = s; pp = &r->next; continue;
         }
         if (r->start < s) { r->end = s; pp = &r->next; continue; }
         if (r->end > t) { uint64_t cut = t - r->start; r->voff += cut; r->start = t; pp = &r->next; continue; }
@@ -1001,33 +1386,72 @@ int munmap(void *a, size_t len) {
     return real_munmap(a, len);
 }
 
-// ------------------------------------------------------------------ hooks stat
+// ------------------------------------------------------------------ hooks stat & access
 static int stat_fallback(const char *hp, uint64_t o, struct stat *b) {
-    char x[1024]; snprintf(x, sizeof x, "%s.xeno", hp);
+    char x[1024];
+    if (!fmt_xeno_path(hp, x, sizeof x)) return -1;
     if (real_stat(x, b) == 0) { b->st_size = (off_t)o; return 0; }
     return -1;
 }
 int stat(const char *p, struct stat *b) {
     init_hooks();
     int rc = real_stat(p, b);
-    if (rc != 0) { uint64_t o = xeno_orig_size(p); if (o && stat_fallback(p, o, b) == 0) return 0; }
+    if (rc != 0 && errno == ENOENT) {
+        int se = errno;
+        uint64_t o = xeno_orig_size(p);
+        if (o && stat_fallback(p, o, b) == 0) return 0;
+        errno = se;
+    }
     return rc;
 }
 int stat64(const char *p, struct stat64 *b) {
     init_hooks();
     int rc = real_stat64(p, b);
-    if (rc != 0) { uint64_t o = xeno_orig_size(p); if (o) { char x[1024]; snprintf(x, sizeof x, "%s.xeno", p);
-        if (real_stat64(x, b) == 0) { b->st_size = (off64_t)o; return 0; } } }
+    if (rc != 0 && errno == ENOENT) {
+        int se = errno;
+        uint64_t o = xeno_orig_size(p);
+        char x[1024];
+        if (o && fmt_xeno_path(p, x, sizeof x) && real_stat64(x, b) == 0) { b->st_size = (off64_t)o; return 0; }
+        errno = se;
+    }
+    return rc;
+}
+int lstat(const char *p, struct stat *b) {
+    init_hooks();
+    int (*fn)(const char *, struct stat *) = real_lstat ? real_lstat : real_stat;
+    int rc = fn(p, b);
+    if (rc != 0 && errno == ENOENT) {
+        int se = errno;
+        uint64_t o = xeno_orig_size(p);
+        char x[1024];
+        if (o && fmt_xeno_path(p, x, sizeof x) && fn(x, b) == 0) { b->st_size = (off_t)o; return 0; }
+        errno = se;
+    }
+    return rc;
+}
+int lstat64(const char *p, struct stat64 *b) {
+    init_hooks();
+    int (*fn)(const char *, struct stat64 *) = real_lstat64 ? real_lstat64 : real_stat64;
+    int rc = fn(p, b);
+    if (rc != 0 && errno == ENOENT) {
+        int se = errno;
+        uint64_t o = xeno_orig_size(p);
+        char x[1024];
+        if (o && fmt_xeno_path(p, x, sizeof x) && fn(x, b) == 0) { b->st_size = (off64_t)o; return 0; }
+        errno = se;
+    }
     return rc;
 }
 int fstatat(int d, const char *p, struct stat *b, int flags) {
     init_hooks();
     int rc = real_fstatat(d, p, b, flags);
-    if (rc != 0) {
+    if (rc != 0 && errno == ENOENT) {
+        int se = errno;
         char ab[1024]; const char *hp = hook_path(d, p, ab, sizeof ab);
         uint64_t o = xeno_orig_size(hp);
-        if (o) { char x[1024]; snprintf(x, sizeof x, "%s.xeno", hp);
-            if (real_fstatat(d, x, b, flags) == 0 || real_stat(hp, b) == 0) { b->st_size = (off_t)o; return 0; } }
+        char x[1024];
+        if (o && fmt_xeno_path(hp, x, sizeof x) && real_fstatat(AT_FDCWD, x, b, flags) == 0) { b->st_size = (off_t)o; return 0; }
+        errno = se;
     }
     return rc;
 }
@@ -1035,12 +1459,45 @@ int fstatat(int d, const char *p, struct stat *b, int flags) {
 int statx(int d, const char *p, int flags, unsigned int mask, struct statx *b) {
     init_hooks();
     int rc = real_statx(d, p, flags, mask, b);
-    if (rc != 0) {
+    if (rc != 0 && errno == ENOENT) {
+        int se = errno;
         char ab[1024]; const char *hp = hook_path(d, p, ab, sizeof ab);
         uint64_t o = xeno_orig_size(hp);
-        if (o) { char x[1024]; snprintf(x, sizeof x, "%s.xeno", hp);
-            if (real_statx(d, x, flags, mask, b) == 0) { b->stx_size = (off_t)o; return 0; } }
+        char x[1024];
+        if (o && fmt_xeno_path(hp, x, sizeof x) && real_statx(AT_FDCWD, x, flags, mask, b) == 0) { b->stx_size = (off_t)o; return 0; }
+        errno = se;
     }
     return rc;
 }
 #endif
+int access(const char *p, int mode) {
+    init_hooks();
+    int (*fn)(const char *, int) = real_access;
+    int rc = fn ? fn(p, mode) : (int)syscall(__NR_access, p, mode);
+    if (rc != 0 && errno == ENOENT) {
+        int se = errno;
+        char x[1024];
+        if (fmt_xeno_path(p, x, sizeof x) && xeno_orig_size(p)) {
+            if (mode & (W_OK | X_OK)) { errno = EACCES; return -1; }
+            return fn ? fn(x, mode) : (int)syscall(__NR_access, x, mode);
+        }
+        errno = se;
+    }
+    return rc;
+}
+int faccessat(int d, const char *p, int mode, int flags) {
+    init_hooks();
+    int (*fn)(int, const char *, int, int) = real_faccessat;
+    int rc = fn ? fn(d, p, mode, flags) : (int)syscall(__NR_faccessat, d, p, mode);
+    if (rc != 0 && errno == ENOENT) {
+        int se = errno;
+        char ab[1024]; const char *hp = hook_path(d, p, ab, sizeof ab);
+        char x[1024];
+        if (fmt_xeno_path(hp, x, sizeof x) && xeno_orig_size(hp)) {
+            if (mode & (W_OK | X_OK)) { errno = EACCES; return -1; }
+            return fn ? fn(AT_FDCWD, x, mode, flags) : (int)syscall(__NR_faccessat, AT_FDCWD, x, mode);
+        }
+        errno = se;
+    }
+    return rc;
+}
