@@ -12,7 +12,7 @@ PK="$ROOT/osfs/xenofs_pack"
 HOST="$TD/xl_xenos_host"
 
 echo "== build XENO-OS + XL host =="
-gcc -O2 -mavx2 -mbmi2 -mfma -fopenmp -shared -fPIC osfs/libxenofs.c -o "$XP" -ldl
+gcc -O2 -mavx2 -mbmi2 -mfma -fopenmp -shared -fPIC osfs/libxenofs.c -o "$XP" -ldl -lm
 gcc -O2 -mavx2 -mbmi2 -mfma -fopenmp osfs/xenofs_pack.c -o "$PK" -lm
 gcc -O2 -Wall -Wextra -I osfs/xl_bridge osfs/xl_bridge/xl_xenos_host.c osfs/xl_bridge/xl_bf16_kernel.c -o "$HOST" -lm
 

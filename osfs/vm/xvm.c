@@ -126,7 +126,7 @@ int xvm_bank_open(XvmBank *b, const char *path, int use_mmap, const char *xvmi_p
         b->total_bytes = (uint64_t)st.st_size;
         void *view = mmap(NULL, (size_t)b->total_bytes, PROT_READ, MAP_SHARED, fd, 0);
         if (view == MAP_FAILED) { close(fd); return -1; }
-        b->os_handle0 = (void *)(intptr_t)fd;
+        b->os_handle0 = (void *)(intptr_t)(fd + 1);
         b->mmap_base = (const uint8_t *)view;
 #endif
     } else {
@@ -167,7 +167,8 @@ void xvm_bank_close(XvmBank *b) {
         if (b->os_handle0) CloseHandle((HANDLE)b->os_handle0);
 #else
         if (b->mmap_base && b->total_bytes) munmap((void *)b->mmap_base, (size_t)b->total_bytes);
-        if (b->os_handle0) close((int)(intptr_t)b->os_handle0);
+        int fd = (int)(intptr_t)b->os_handle0 - 1;
+        if (fd >= 0) close(fd);
 #endif
     } else {
         if (b->file_ptr) fclose((FILE *)b->file_ptr);
@@ -281,9 +282,11 @@ int xvm_exec(XvmState *st, const XvmProgram *prog, XvmBank *bank, const float *i
         case XVM_OP_NOP:
             break;
         case XVM_OP_RMSNORM:
+            if (in->dst >= XVM_REGS || in->src0 >= XVM_REGS) { st->rc = -4; return -1; }
             xl_xvm_rmsnorm(st->reg[in->dst], st->reg[in->src0], in->fparam);
             break;
         case XVM_OP_GEMV_BF16: {
+            if (in->dst >= XVM_REGS || in->src0 >= XVM_REGS) { st->rc = -4; return -1; }
             memset(st->reg[in->dst], 0, sizeof(st->reg[in->dst]));
             float x_l2 = xl_xvm_vec_l2(st->reg[in->src0]);
             for (uint32_t ti = 0; ti < in->tile_count; ++ti) {
@@ -305,6 +308,7 @@ int xvm_exec(XvmState *st, const XvmProgram *prog, XvmBank *bank, const float *i
             break;
         }
         case XVM_OP_ACT: {
+            if (in->dst >= XVM_REGS || in->src0 >= XVM_REGS) { st->rc = -4; return -1; }
             int kind = in->iparam & 0xFF;
             int sp = (in->iparam >> 8) & 1;
             if (sp) xl_xvm_act_spear_fast(st->reg[in->dst], st->reg[in->src0], kind);
@@ -312,13 +316,16 @@ int xvm_exec(XvmState *st, const XvmProgram *prog, XvmBank *bank, const float *i
             break;
         }
         case XVM_OP_SWIGLU:
+            if (in->dst >= XVM_REGS || in->src0 >= XVM_REGS || in->src1 >= XVM_REGS) { st->rc = -4; return -1; }
             if (in->iparam) xl_xvm_swiglu_fast(st->reg[in->dst], st->reg[in->src0], st->reg[in->src1]);
             else xl_xvm_swiglu_exact(st->reg[in->dst], st->reg[in->src0], st->reg[in->src1]);
             break;
         case XVM_OP_ADD:
+            if (in->dst >= XVM_REGS || in->src0 >= XVM_REGS || in->src1 >= XVM_REGS) { st->rc = -4; return -1; }
             xl_xvm_add_vec(st->reg[in->dst], st->reg[in->src0], st->reg[in->src1]);
             break;
         case XVM_OP_SOFTMAX_ARGMAX:
+            if (in->dst >= XVM_REGS || in->src0 >= XVM_REGS) { st->rc = -4; return -1; }
             st->top1_idx = xl_xvm_softmax_argmax(st->reg[in->dst], st->reg[in->src0]);
             st->out_hash = fnv1a_bytes(st->reg[in->dst], sizeof(st->reg[in->dst]), st->out_hash);
             for (size_t i = 0; i < XVM_COLS; ++i) {

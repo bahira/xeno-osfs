@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env bash
+#!/usr/bin/env bash
 # osfs_vm_test.sh â€” End-to-end proof for XVM (XENO Virtual Tensor Machine):
 #   1. Runs a 16-layer Transformer-FFN bytecode program (XL + SPEAR kernels) over a
 #      32 MiB virtual BF16 weight bank inside a 2 MiB XENO-OS lazy memfd budget
@@ -17,7 +17,7 @@ PK="$ROOT/osfs/xenofs_pack"
 XVM="$TD/xvm"
 
 echo "== build libxenofs + xenofs_pack + XVM (O3 AVX2+FMA) =="
-gcc -O2 -mavx2 -mbmi2 -mfma -fopenmp -shared -fPIC osfs/libxenofs.c -o "$XP" -ldl
+gcc -O2 -mavx2 -mbmi2 -mfma -fopenmp -shared -fPIC osfs/libxenofs.c -o "$XP" -ldl -lm
 gcc -O2 -mavx2 -mbmi2 -mfma -fopenmp osfs/xenofs_pack.c -o "$PK" -lm
 gcc -std=c99 -O3 -mavx2 -mfma -ffast-math -Wall -Wextra -Werror \
     -I osfs/xl_bridge -I osfs/vm \

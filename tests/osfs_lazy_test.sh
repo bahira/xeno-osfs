@@ -28,7 +28,7 @@ chk(){ if [ "$1" = "$2" ]; then PASS=$((PASS+1)); echo "  ✅ $3"; else FAIL=$((
 if [ "${BIG:-0}" = 1 ]; then G_MIB=100; Z_MIB=4080; V_MIB=4400; else G_MIB=24; Z_MIB=104; V_MIB=64; fi
 
 echo "== build =="
-gcc -O2 -mavx2 -mbmi2 -mfma -fopenmp -shared -fPIC osfs/libxenofs.c -o "$XP" -ldl || { echo "❌ build libxenofs.so"; exit 1; }
+gcc -O2 -mavx2 -mbmi2 -mfma -fopenmp -shared -fPIC osfs/libxenofs.c -o "$XP" -ldl -lm || { echo "❌ build libxenofs.so"; exit 1; }
 gcc -O2 -mavx2 -mbmi2 -mfma tests/xenofs_genpack.c -o "$GP" -lm || { echo "❌ build genpack"; exit 1; }
 
 echo "== génération (sans matérialiser l'original) =="
@@ -232,6 +232,53 @@ chk ENOENT "$(LD_PRELOAD=$XP python3 -c "
 import os, errno
 try: os.open('$TD/absent.bin', os.O_RDONLY); print('ouvert')
 except OSError as e: print('ENOENT' if e.errno == errno.ENOENT else e.strerror)")" "fichier absent : errno ENOENT préservé"
+
+echo "== XENO-PTE (M1) : adaptateurs mmap zéro-copie =="
+if gcc -O2 -Wall -Wextra -Werror -mavx2 -mfma -I osfs tests/test_xeno_pte_adapter.c -o "$TD/test_xeno_pte" 2>"$TD/pte.err" && "$TD/test_xeno_pte" >"$TD/pte.out" 2>&1; then
+    cat "$TD/pte.out"
+    chk ok ok "XENO-PTE : 0-bit diff + Private_Dirty=0 kB + CRC32C guards"
+else
+    cat "$TD/pte.err" "$TD/pte.out" 2>/dev/null
+    chk ok ko "XENO-PTE : 0-bit diff + Private_Dirty=0 kB + CRC32C guards"
+fi
+
+echo "== XENO-LAZARUS (M2) : réparation CRC-32C GF(2) + MITM + XENO_OS_HEAL=1 =="
+if gcc -O2 -Wall -Wextra -Werror -I core tests/test_xeno_crc32c_heal.c -o "$TD/test_xeno_heal" 2>"$TD/heal.err" && "$TD/test_xeno_heal" >"$TD/heal.out" 2>&1; then
+    cat "$TD/heal.out"
+    chk ok ok "XENO-LAZARUS : Gauss 4B + MITM 256^4 bit-exact"
+else
+    cat "$TD/heal.err" "$TD/heal.out" 2>/dev/null
+    chk ok ko "XENO-LAZARUS : Gauss 4B + MITM 256^4 bit-exact"
+fi
+
+python3 - <<'PY' "$TD/heal_raw.bin"
+import sys
+n = 128 * 1024
+buf = bytearray(((i * 73) ^ (i >> 5) ^ 0x5A) & 0xFF for i in range(n))
+with open(sys.argv[1], "wb") as f:
+    f.write(buf)
+PY
+HEAL_SHA=$(sha256sum "$TD/heal_raw.bin" | cut -d' ' -f1)
+"$TD/xenofs_pack" "$TD/heal_raw.bin" "$TD/heal_raw.bin.xeno" >/dev/null && rm -f "$TD/heal_raw.bin"
+python3 - <<'PY' "$TD/heal_raw.bin.xeno" "$TD/heal_raw.bin.xeno.crc32c"
+import sys
+src, side = sys.argv[1], sys.argv[2]
+data = bytearray(open(src, "rb").read())
+def crc32c(b):
+    c = 0xFFFFFFFF
+    for byte in b:
+        c ^= byte
+        for _ in range(8):
+            c = (c >> 1) ^ (0x82F63B78 if (c & 1) else 0)
+    return c ^ 0xFFFFFFFF
+orig_crc = crc32c(data)
+off = 128
+if len(data) > off + 16:
+    data[off:off+4] = b"\x00\x00\x00\x00"
+open(src, "wb").write(data)
+open(side, "w").write(f"{orig_crc:08x} {off} {off+1} {off+2} {off+3}\n")
+PY
+chk "$HEAL_SHA" "$(LD_PRELOAD=$XP XENO_OS_HEAL=1 XENO_OS_LAZY=0 sha256sum "$TD/heal_raw.bin" 2>/dev/null | cut -d' ' -f1)" "XENO-LAZARUS E2E : LD_PRELOAD XENO_OS_HEAL=1 restaure SHA-256 exact"
 
 echo
 echo "== BILAN LAZY : $PASS ✅ / $FAIL ❌ =="

@@ -9,7 +9,7 @@ jobs:
       - uses: actions/checkout@v5
       - name: Build XENO-OS shared library, packer, and v7 ASM test
         run: |
-          gcc -O2 -mavx2 -mbmi2 -mfma -fopenmp -shared -fPIC osfs/libxenofs.c -o osfs/libxenofs.so -ldl -Wall
+          gcc -O2 -mavx2 -mbmi2 -mfma -fopenmp -shared -fPIC osfs/libxenofs.c -o osfs/libxenofs.so -ldl -lm -Wall
           gcc -O2 -mavx2 -mbmi2 -mfma -fopenmp osfs/xenofs_pack.c -o osfs/xenofs_pack -lm -Wall
           gcc -O2 -mavx2 -c osfs/asm/xeno_v7_dec_blk_asm.S -o /tmp/xeno_v7_asm.o
           gcc -O2 -mavx2 -mbmi2 osfs/asm/test_v7_dec.c /tmp/xeno_v7_asm.o -o /tmp/test_v7_dec -lm

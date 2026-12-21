@@ -1,0 +1,21 @@
+# XVM / VM Taxonomy in the `bahira` Ecosystem
+
+The acronym **`XVM`** currently refers to **four distinct, incompatible implementations** across the `bahira` repositories, plus three adjacent VM/bare-metal projects. This document clarifies each entity's actual scope, implementation, and limits.
+
+| # | Name / Repository | Actual Mechanism | Primary Source |
+| :- | :--- | :--- | :--- |
+| 1 | **`xeno-browser` (`XVM v1`)** | Python `zlib`-compressed JSON page arena (`2 MiB` decompressed window + optional backing cap) + append-only `mmap` vault + C99 layout/adblock helpers | `bahira/xeno-browser`: `xvm_arena.py`, `xvm_mmap_vault.py`, `kernels/xl_html_shield.c` |
+| 2 | **`bahira/xeno/tools` (`XVM v2`)** | Dashboard event arena (`XVMEventArena`: `zlib` slabs + `SHA-256` verify + `xl_xvm_pick_victim`, optional `max_backing_bytes`) | `bahira/xeno`: `tools/xvm_dashboard_core.py`, `tools/kernels/dashboard_xl_runtime.c` |
+| 3 | **`xeno-osfs` (`libxenofs.c` = `XVM v3`)** | Transparent compressed VFS (`LD_PRELOAD` `PROT_NONE`/`SIGSEGV` + `FALLOC_FL_PUNCH_HOLE` FIFO/LFU/aging-LFU memfd window on Linux; Win32 IAT on Windows). Described as "XVM (XENO Virtual Memory)" in `bahira/xeno/docs/data/ecosystem_status.json:24`. **Source of truth for `core/xeno_core.h` and `osfs/libxenofs.c` is `bahira/xeno`.** | `osfs/libxenofs.c`, `osfs/win/xenofs_win.c`, `core/xeno_core.h` |
+| 4 | **`xeno-osfs/osfs/vm/` (`XVM v4`)** | Bytecode tensor VM (8 opcodes: `NOP`, `RMSNORM`, `GEMV_BF16`, `ACT`, `SWIGLU`, `ADD`, `SOFTMAX_ARGMAX`, `HALT`) executing XL-compiled C99 kernels over `.xeno` BF16 banks via `XENO-OS`. Present **only** in `bahira/xeno-osfs`. | `osfs/vm/{xvm.h,xvm.c,xvm_cli.c,xvm_kernels.c}` |
+
+## Related Projects (Not "XVM")
+
+- **`bahira/SpearVM` (`SPUR-64`)**: SIMD math/NN library plus a register-based bytecode VM and W^X x86-64 JIT compiler (`src/spur_posix.c`).
+- **`bahira/kernel-forge`**: Stack-based bytecode VM (`float64`, `Fraction`, interval arithmetic) with Bernstein polynomial error certificates for transcendental approximations.
+- **`bahira/xeno-kernel`**: Bare-metal x86-64 UEFI kernel (no OS/libc) running *inside* QEMU+OVMF — not a virtual machine itself.
+
+## Sync Ownership
+
+- **`bahira/xeno`** is the canonical upstream for `core/xeno_core.h` and `osfs/libxenofs.c` (plus synced copies of `osfs/{asm,linux,win,xenofs_pack.c,xl_bridge}`).
+- **`bahira/xeno-osfs`** mirrors those files and additionally hosts `osfs/vm/` (`XVM v4`).

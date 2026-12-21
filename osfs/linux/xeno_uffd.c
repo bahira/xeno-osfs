@@ -49,21 +49,27 @@ struct XenoUffd {
 // ---------------------------------------------------------------- pack (XLP1)
 // Byte-identical to xl_pack in osfs/win/xeno_lazy.c so containers interoperate.
 int xlf_pack(const char *in, const char *out, unsigned page_size) {
+    if (!in || !out || page_size == 0) return 1;
     FILE *f = fopen(in, "rb"); if (!f) return 1;
     fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+    if (sz <= 0) { fclose(f); return 1; }
     uint8_t *src = malloc((size_t)sz);
     if (!src || fread(src, 1, (size_t)sz, f) != (size_t)sz) { fclose(f); free(src); return 1; }
     fclose(f);
     unsigned n_pages = (unsigned)(((size_t)sz + page_size - 1) / page_size);
-    uint8_t **comp = malloc((size_t)n_pages * sizeof(uint8_t *));
-    unsigned *clen = malloc((size_t)n_pages * sizeof(unsigned));
+    uint8_t **comp = calloc(n_pages, sizeof(uint8_t *));
+    unsigned *clen = calloc(n_pages, sizeof(unsigned));
     uint8_t *outb = malloc((size_t)page_size * 2 + 4096);
+    if (!comp || !clen || !outb) { free(comp); free(clen); free(outb); free(src); return 1; }
     for (unsigned p = 0; p < n_pages; p++) {
         size_t len = (size_t)page_size;
         if ((size_t)(p + 1) * page_size > (size_t)sz) len = (size_t)sz - (size_t)p * page_size;
         uint8_t mode = 0;
         size_t c = xeno_compress_auto(src + (size_t)p * page_size, len, outb, &mode);
-        comp[p] = malloc(c); memcpy(comp[p], outb, c); clen[p] = (unsigned)c;
+        if (c == 0 || c > 0xFFFFFFFFULL) { for (unsigned j = 0; j < p; j++) free(comp[j]); free(comp); free(clen); free(outb); free(src); return 1; }
+        comp[p] = malloc(c);
+        if (!comp[p]) { for (unsigned j = 0; j < p; j++) free(comp[j]); free(comp); free(clen); free(outb); free(src); return 1; }
+        memcpy(comp[p], outb, c); clen[p] = (unsigned)c;
     }
     FILE *g = fopen(out, "wb");
     if (!g) { for (unsigned p = 0; p < n_pages; p++) free(comp[p]); free(comp); free(clen); free(outb); free(src); return 1; }
@@ -73,14 +79,15 @@ int xlf_pack(const char *in, const char *out, unsigned page_size) {
     unsigned off = 4 + 8 + 8 + 4 * (n_pages + 1);
     for (unsigned p = 0; p <= n_pages; p++) { fwrite(&off, 4, 1, g); if (p < n_pages) off += clen[p]; }
     for (unsigned p = 0; p < n_pages; p++) fwrite(comp[p], 1, clen[p], g);
-    fclose(g);
+    int werr = fclose(g);
     for (unsigned p = 0; p < n_pages; p++) free(comp[p]);
     free(comp); free(clen); free(outb); free(src);
-    return 0;
+    return werr == 0 ? 0 : 1;
 }
 
 // ---------------------------------------------------------------- open / close
 XenoUffd *xlf_open(const char *path) {
+    if (!path) return NULL;
     int fd = open(path, O_RDONLY); if (fd < 0) return NULL;
     struct stat st;
     if (fstat(fd, &st) != 0 || st.st_size < 20) { close(fd); return NULL; }
@@ -91,9 +98,9 @@ XenoUffd *xlf_open(const char *path) {
     memcpy(&page_size, hdr + 4, 4);
     memcpy(&n_pages, hdr + 8, 4);
     memcpy(&orig_size, hdr + 12, 8);
-    if (page_size == 0 || n_pages == 0 || orig_size == 0) { close(fd); return NULL; }
-    // offset table must lie within the file: 4*(n_pages+1) bytes at offset 20
-    if ((unsigned long long)20 + 4ULL * (n_pages + 1) > (unsigned long long)st.st_size) { close(fd); return NULL; }
+    if (page_size == 0 || n_pages == 0 || orig_size == 0 || n_pages == 0xFFFFFFFFU) { close(fd); return NULL; }
+    // offset table must lie within the file: 4*(n_pages+1) bytes at offset 20 (64-bit math avoids wrap)
+    if (20ULL + 4ULL * ((unsigned long long)n_pages + 1ULL) > (unsigned long long)st.st_size) { close(fd); return NULL; }
     const uint8_t *blob = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
     if (blob == MAP_FAILED) return NULL;
@@ -103,12 +110,12 @@ XenoUffd *xlf_open(const char *path) {
     x->page_size = page_size; x->n_pages = n_pages; x->orig_size = orig_size;
     x->uffd = -1;
     // copy the offset table into host-order u32 (file is little-endian, as in xeno_lazy.c)
-    x->off = malloc((size_t)(n_pages + 1) * 4);
-    memcpy(x->off, blob + 20, (size_t)(n_pages + 1) * 4);
+    x->off = malloc(((size_t)n_pages + 1) * 4);
     x->cache = calloc(n_pages, sizeof(uint8_t *));
     x->resident = calloc(n_pages, 1);
     x->last = calloc(n_pages, sizeof(unsigned long long));
     if (!x->off || !x->cache || !x->resident || !x->last) { xlf_close(x); return NULL; }
+    memcpy(x->off, blob + 20, ((size_t)n_pages + 1) * 4);
     return x;
 }
 
@@ -222,8 +229,10 @@ static void *uffd_handler(void *arg) {
 
 // ---------------------------------------------------------------- view
 void *xlf_view(XenoUffd *x, size_t window_bytes) {
+    if (!x) { errno = EINVAL; return MAP_FAILED; }
     unsigned SP = (unsigned)sysconf(_SC_PAGESIZE);
     if (x->page_size % SP != 0) { errno = EINVAL; return MAP_FAILED; } // slicing requires page_size % SP == 0
+    if (x->orig_size > (unsigned long long)(SIZE_MAX - SP)) { errno = EOVERFLOW; return MAP_FAILED; }
     size_t view_len = ((size_t)x->orig_size + SP - 1) & ~((size_t)SP - 1);
     void *view = mmap(NULL, view_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (view == MAP_FAILED) return MAP_FAILED;
