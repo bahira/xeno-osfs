@@ -62,6 +62,8 @@ extern void __chk_fail(void) __attribute__((noreturn));
 #include <immintrin.h>
 #include <omp.h>
 #include "../core/xeno_core.h"
+#include "../core/crc32c.h"
+#include "../core/xeno_crc32c_heal.h"
 
 #define XENO_MAGIC_V1 "XNFS"
 #define XENO_MAGIC_V2 "XNF2"
@@ -293,6 +295,7 @@ static void init_hooks_once(void) {
     real_sendfile = dlsym(RTLD_NEXT, "sendfile");
     real_sendfile64 = dlsym(RTLD_NEXT, "sendfile64");
     real_copy_file_range = dlsym(RTLD_NEXT, "copy_file_range");
+    crc32c_init();
     pthread_atfork(atfork_prepare, atfork_parent, atfork_child);
 }
 static void init_hooks(void) {
@@ -778,16 +781,94 @@ static int fmt_xeno_path(const char *path, char *out, size_t cap) {
 // ------------------------------------------------- création d'entrée depuis .xeno
 // conteneur mappé en lecture seule (page cache, évictable par le noyau) : jamais chargé en RAM
 // d'un bloc -> le lazy tient même quand le .xeno compressé dépasse lui-même la RAM.
-static uint8_t *slurp_xeno(const char *xpath, size_t *xsz) {
+static size_t xeno_payload_start(const uint8_t *b, size_t sz) {
+    if (sz >= 24 && !memcmp(b, XENO_MAGIC_V2, 4)) {
+        uint64_t nblk = 0; memcpy(&nblk, b + 16, 8);
+        if (nblk <= (sz - 24) / 8) return 24 + (size_t)nblk * 8 + 1;
+    } else if (sz >= 20 && !memcmp(b, XENO_MAGIC_GEN, 4)) {
+        uint32_t nchk = 0; memcpy(&nchk, b + 16, 4);
+        if ((uint64_t)nchk <= (sz - 20) / 8) return 20 + (size_t)nchk * 8;
+    } else if (sz >= 20 && !memcmp(b, XENO_MAGIC_V1, 4)) {
+        uint64_t nblk = 0; memcpy(&nblk, b + 12, 8);
+        if (nblk <= (sz - 20) / 8) return 20 + (size_t)nblk * 8;
+    } else if (sz >= 13 && !memcmp(b, "XN27", 4)) {
+        return (b[4] & 0x80) ? 13 : 9;
+    }
+    return 0;
+}
+
+static uint8_t *slurp_xeno_try_heal(int fd, uint8_t *b, size_t sz, const char *xpath) {
+    const char *hs = getenv("XENO_OS_HEAL");
+    if (!hs || hs[0] != '1') return b;
+    char spath[1040];
+    int sn = snprintf(spath, sizeof spath, "%s.crc32c", xpath);
+    if (sn <= 0 || (size_t)sn >= sizeof spath) return b;
+    int sfd = (int)syscall(__NR_openat, AT_FDCWD, spath, O_RDONLY | O_CLOEXEC);
+    if (sfd < 0) return b;
+    char txt[256];
+    ssize_t r = syscall(__NR_pread64, sfd, txt, sizeof txt - 1, (off_t)0);
+    real_close(sfd);
+    if (r <= 0) return b;
+    txt[r] = 0;
+    char *end = NULL;
+    unsigned long tv = strtoul(txt, &end, 16);
+    if (end == txt) return b;
+    uint32_t target_crc = (uint32_t)tv;
+    if (crc32c(0u, b, sz) == target_crc) return b;
+
+    size_t offs[4];
+    size_t k = 0;
+    while (k < 4 && end && *end) {
+        while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n' || *end == ',') end++;
+        if (!*end) break;
+        char *nend = NULL;
+        unsigned long long ov = strtoull(end, &nend, 10);
+        if (nend == end) break;
+        offs[k++] = (size_t)ov;
+        end = nend;
+    }
+
+    // Re-map private writable CoW page cache (never mutates the on-disk .xeno).
+    void *w = real_mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    if (w == MAP_FAILED) return b;
+    uint8_t *wb = (uint8_t *)w;
+    int healed = 0;
+    if (k > 0) {
+        healed = (xeno_crc32c_heal_4bytes(wb, sz, target_crc, offs, k) == 0);
+    } else {
+        size_t start = (xeno_payload_start(wb, sz) + 3u) & ~(size_t)3u;
+        for (size_t i = start; i + 4u <= sz; i += 4u) {
+            if (wb[i] == 0u && wb[i + 1u] == 0u && wb[i + 2u] == 0u && wb[i + 3u] == 0u) {
+                size_t zoffs[4] = { i, i + 1u, i + 2u, i + 3u };
+                if (xeno_crc32c_heal_4bytes(wb, sz, target_crc, zoffs, 4u) == 0) {
+                    healed = 1;
+                    break;
+                }
+            }
+        }
+    }
+    if (healed) {
+        syscall(__NR_mprotect, wb, sz, PROT_READ);
+        real_munmap(b, sz);
+        return wb;
+    }
+    real_munmap(wb, sz);
+    return b;
+}
+
+static __attribute__((noinline)) uint8_t *slurp_xeno(const char *xpath, size_t *xsz) {
     init_hooks();
     int fd = (int)syscall(__NR_openat, AT_FDCWD, xpath, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return NULL;
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 20) { real_close(fd); return NULL; }
-    void *b = real_mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    size_t sz = (size_t)st.st_size;
+    void *b = real_mmap(NULL, sz, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (b == MAP_FAILED) { real_close(fd); return NULL; }
+    uint8_t *res = slurp_xeno_try_heal(fd, (uint8_t *)b, sz, xpath);
     real_close(fd);
-    if (b == MAP_FAILED) return NULL;
-    *xsz = (size_t)st.st_size; return (uint8_t *)b;
+    *xsz = sz;
+    return res;
 }
 // lit seulement la taille virtuelle (pour stat)
 static uint64_t xeno_orig_size(const char *path) {

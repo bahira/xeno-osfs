@@ -233,6 +233,15 @@ import os, errno
 try: os.open('$TD/absent.bin', os.O_RDONLY); print('ouvert')
 except OSError as e: print('ENOENT' if e.errno == errno.ENOENT else e.strerror)")" "fichier absent : errno ENOENT préservé"
 
+echo "== XENO-PTE (M1) : adaptateurs mmap zéro-copie =="
+if gcc -O2 -Wall -Wextra -Werror -mavx2 -mfma -I osfs tests/test_xeno_pte_adapter.c -o "$TD/test_xeno_pte" 2>"$TD/pte.err" && "$TD/test_xeno_pte" >"$TD/pte.out" 2>&1; then
+    cat "$TD/pte.out"
+    chk ok ok "XENO-PTE : 0-bit diff + Private_Dirty=0 kB + CRC32C guards"
+else
+    cat "$TD/pte.err" "$TD/pte.out" 2>/dev/null
+    chk ok ko "XENO-PTE : 0-bit diff + Private_Dirty=0 kB + CRC32C guards"
+fi
+
 echo
 echo "== BILAN LAZY : $PASS ✅ / $FAIL ❌ =="
 [ "$FAIL" = 0 ]
