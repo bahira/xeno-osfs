@@ -242,6 +242,44 @@ else
     chk ok ko "XENO-PTE : 0-bit diff + Private_Dirty=0 kB + CRC32C guards"
 fi
 
+echo "== XENO-LAZARUS (M2) : réparation CRC-32C GF(2) + MITM + XENO_OS_HEAL=1 =="
+if gcc -O2 -Wall -Wextra -Werror -I core tests/test_xeno_crc32c_heal.c -o "$TD/test_xeno_heal" 2>"$TD/heal.err" && "$TD/test_xeno_heal" >"$TD/heal.out" 2>&1; then
+    cat "$TD/heal.out"
+    chk ok ok "XENO-LAZARUS : Gauss 4B + MITM 256^4 bit-exact"
+else
+    cat "$TD/heal.err" "$TD/heal.out" 2>/dev/null
+    chk ok ko "XENO-LAZARUS : Gauss 4B + MITM 256^4 bit-exact"
+fi
+
+python3 - <<'PY' "$TD/heal_raw.bin"
+import sys
+n = 128 * 1024
+buf = bytearray(((i * 73) ^ (i >> 5) ^ 0x5A) & 0xFF for i in range(n))
+with open(sys.argv[1], "wb") as f:
+    f.write(buf)
+PY
+HEAL_SHA=$(sha256sum "$TD/heal_raw.bin" | cut -d' ' -f1)
+"$TD/xenofs_pack" "$TD/heal_raw.bin" "$TD/heal_raw.bin.xeno" >/dev/null && rm -f "$TD/heal_raw.bin"
+python3 - <<'PY' "$TD/heal_raw.bin.xeno" "$TD/heal_raw.bin.xeno.crc32c"
+import sys
+src, side = sys.argv[1], sys.argv[2]
+data = bytearray(open(src, "rb").read())
+def crc32c(b):
+    c = 0xFFFFFFFF
+    for byte in b:
+        c ^= byte
+        for _ in range(8):
+            c = (c >> 1) ^ (0x82F63B78 if (c & 1) else 0)
+    return c ^ 0xFFFFFFFF
+orig_crc = crc32c(data)
+off = 128
+if len(data) > off + 16:
+    data[off:off+4] = b"\x00\x00\x00\x00"
+open(src, "wb").write(data)
+open(side, "w").write(f"{orig_crc:08x} {off} {off+1} {off+2} {off+3}\n")
+PY
+chk "$HEAL_SHA" "$(LD_PRELOAD=$XP XENO_OS_HEAL=1 XENO_OS_LAZY=0 sha256sum "$TD/heal_raw.bin" 2>/dev/null | cut -d' ' -f1)" "XENO-LAZARUS E2E : LD_PRELOAD XENO_OS_HEAL=1 restaure SHA-256 exact"
+
 echo
 echo "== BILAN LAZY : $PASS ✅ / $FAIL ❌ =="
 [ "$FAIL" = 0 ]
