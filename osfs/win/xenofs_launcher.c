@@ -2,6 +2,7 @@
 // Usage: xenofs.exe <program> [args...]
 #include <windows.h>
 #include <stdio.h>
+#include <wchar.h>
 
 int main(void)
 {
