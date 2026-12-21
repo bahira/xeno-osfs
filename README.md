@@ -10,7 +10,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Ko-fi](https://img.shields.io/badge/Support-Ko--fi-ff5e5b?logo=ko-fi&logoColor=white)](https://ko-fi.com/bahira)
 
-**[XENO Core (`bahira/xeno`)](https://github.com/bahira/xeno)** · **[Interactive Hub](https://bahira.github.io/xeno/)** · **[XL Compiler (`bahira/xeno-lang`)](https://github.com/bahira/xeno-lang)** · **[XVM VM (`osfs/vm/`)](osfs/vm/README.md)** · **[CI Outputs (`docs/CI.md`)](docs/CI.md)** · **[Honest Limits](#honest-limits)**
+**[XENO Core (`bahira/xeno`)](https://github.com/bahira/xeno)** · **[Interactive Hub](https://bahira.github.io/xeno/)** · **[XL Compiler (`bahira/xeno-lang`)](https://github.com/bahira/xeno-lang)** · **[XVM VM (`osfs/vm/`)](osfs/vm/README.md)** · **[XVM Taxonomy (`docs/XVM_TAXONOMY.md`)](docs/XVM_TAXONOMY.md)** · **[CI Outputs (`docs/CI.md`)](docs/CI.md)** · **[Honest Limits](#honest-limits)**
 
 <br/>
 
@@ -18,9 +18,9 @@
 
 </div>
 
-**Your model files stay compressed on disk, and unchanged applications read, `stat`, and `mmap` them bit-for-bit.**
+**Your model files stay compressed on disk, and dynamically linked applications (glibc/Win32) read, `stat`, and `mmap` them bit-for-bit.**
 
-On **Linux**, `osfs/libxenofs.so` (`LD_PRELOAD`) intercepts `open`/`openat`/`statx`/`read`/`pread`/`fopen` (`fopencookie`)/`splice`/`sendfile`/`copy_file_range` and `mmap` (`PROT_NONE` + `SIGSEGV`, without `root`). On **Windows**, `osfs/xenofs.dll` + `xenofs.exe` hook Win32 IAT entries (`CreateFileW/A`, `GetFileAttributesW/A/Ex`, `CreateFileMappingW/A`, `ReadFile`, `CloseHandle`). Both layers share [`core/xeno_core.h`](core/xeno_core.h) (`memcmp == 0`).
+On **Linux**, `osfs/libxenofs.so` (`LD_PRELOAD`) intercepts `open`/`openat`/`stat`/`lstat`/`fstatat`/`statx`/`access`/`faccessat`/`read`/`readv`/`pread`/`preadv`/`write`/`pwrite`/`ftruncate`/`fcntl`/`fcntl64`/`fopen` (`fopencookie` + `fileno()`)/`splice`/`sendfile`/`copy_file_range` and `mmap` (`PROT_NONE` + `SIGSEGV`, without `root`), linked with `-ldl -lm`. On **Windows**, `osfs/xenofs.dll` + `xenofs.exe` hook Win32 IAT entries (`CreateFileW/A`, `GetFileAttributesW/A/Ex`, `CreateFileMappingW/A`, `ReadFile`, `CloseHandle`). Both layers share [`core/xeno_core.h`](core/xeno_core.h) (`memcmp == 0`), with **`bahira/xeno`** as the canonical upstream for `core/xeno_core.h` and `osfs/libxenofs.c`.
 
 ---
 
@@ -29,12 +29,14 @@ On **Linux**, `osfs/libxenofs.so` (`LD_PRELOAD`) intercepts `open`/`openat`/`sta
 ### Linux (`LD_PRELOAD` + Bounded Lazy Mode)
 
 ```bash
-gcc -O3 -march=native -mavx2 -mbmi2 -mfma -fopenmp -shared -fPIC osfs/libxenofs.c -o osfs/libxenofs.so -ldl
+gcc -O3 -march=native -mavx2 -mbmi2 -mfma -fopenmp -shared -fPIC osfs/libxenofs.c -o osfs/libxenofs.so -ldl -lm
 gcc -O3 -march=native -mavx2 -mbmi2 -mfma -fopenmp osfs/xenofs_pack.c -o osfs/xenofs_pack -lm
 
 ./osfs/xenofs_pack model.bf16 model.bf16.xeno && rm model.bf16
 LD_PRELOAD=./osfs/libxenofs.so sha256sum model.bf16      # works seamlessly after rm
 ```
+
+Optional runtime tuning knobs (synced from `bahira/xeno`, all default `0`/off): `XENO_OS_RA_UNITS=N` (sequential readahead), `XENO_OS_HOTSET={1,2}` (LFU / aging-LFU eviction), `XENO_OS_THP=1` (`MADV_HUGEPAGE`), `XENO_OS_NT=1` (non-temporal stores into `MAP_SHARED`).
 
 ### Windows (`MinGW UCRT64` + `xenofs.exe` Launcher)
 
@@ -64,13 +66,13 @@ bash tests/osfs_xl_test.sh   # compares raw vs eager vs lazy stdio vs PROT_NONE/
 
 | Component | Role |
 | :--- | :--- |
-| [`osfs/libxenofs.c`](osfs/libxenofs.c) | Linux `LD_PRELOAD` VFS (`XNFS`, `XNF2`, `XN2G`, `XN27`): bounded FIFO memfd eviction (`FALLOC_FL_PUNCH_HOLE`), `PROT_NONE`/`SIGSEGV` fault decode, `v7_blk_safe()` + `sigsetjmp` corruption guards (`EIO`/`SIGBUS`) on both lazy and eager OpenMP paths |
-| [`osfs/linux/xeno_uffd.c`](osfs/linux/xeno_uffd.c) | Linux `userfaultfd` lazy VFS for `XLP1` containers (shared byte-for-byte with Windows [`osfs/win/xeno_lazy.c`](osfs/win/xeno_lazy.c); see [RESULTS.md](osfs/linux/RESULTS.md)) |
-| [`osfs/win/xenofs_win.c`](osfs/win/xenofs_win.c) + [`xenofs_launcher.c`](osfs/win/xenofs_launcher.c) | Windows DLL + launcher hooking `CreateFileW/A` (`FILE_READ_ATTRIBUTES` supported), `GetFileAttributesW/A/Ex`, `CreateFileMappingW/A` (`mmap.mmap`), `ReadFile`, and `CloseHandle` (CFG-enabled) |
+| [`osfs/libxenofs.c`](osfs/libxenofs.c) | Linux `LD_PRELOAD` VFS (`XNFS`, `XNF2`, `XN2G`, `XN27`): bounded FIFO/LFU/aging-LFU memfd eviction (`FALLOC_FL_PUNCH_HOLE`), `PROT_NONE`/`SIGSEGV` fault decode, `O_RDONLY`/`O_CLOEXEC`/`MFD_CLOEXEC`, `pthread_atfork` isolation, `v7_blk_safe()` + `sigsetjmp` corruption guards (`EIO`/`SIGBUS`) |
+| [`osfs/linux/xeno_uffd.c`](osfs/linux/xeno_uffd.c) | Standalone Linux `userfaultfd` lazy VFS for `XLP1` containers (shared format with Windows [`osfs/win/xeno_lazy.c`](osfs/win/xeno_lazy.c); not wired into `libxenofs.so`; see [RESULTS.md](osfs/linux/RESULTS.md)) |
+| [`osfs/win/xenofs_win.c`](osfs/win/xenofs_win.c) + [`xenofs_launcher.c`](osfs/win/xenofs_launcher.c) | Windows DLL + launcher hooking `CreateFileW/A` (`ERROR_FILE_NOT_FOUND`-only fallback), `GetFileAttributesW/A/Ex`, `CreateFileMappingW/A`, `ReadFile` (`v7_blk_safe_win`), and `CloseHandle` (refcounted, CFG-enabled) |
 | [`osfs/xenofs_pack.c`](osfs/xenofs_pack.c) | Auto-aligning (`shift 0/1`) `XNF2` v7 BF16 + `XN2G` 2 MiB chunk packer |
-| [`osfs/asm/`](osfs/asm/) | Pure x86-64 `AVX2` v7 block decoders (`GAS` + `NASM`), bit-exact vs C (`~10.8 GB/s`) |
+| [`osfs/asm/`](osfs/asm/) | Pure x86-64 `AVX2` v7 block decoders (`GAS` + `NASM`), bit-exact vs C (measured Xeon 2.0 GHz: **`4.7 GB/s`** median after `vbroadcasti128` fix vs `2.9 GB/s` before; CI `ubuntu-latest`: `5.9 GB/s` pre-fix vs `6.3 GB/s` C intrinsics) |
 | [`osfs/xl_bridge/`](osfs/xl_bridge/README.md) | `XL` (`xeno-lang`) BF16 kernel executed zero-copy over compressed `.xeno` files (`Linux` & `Windows`) |
-| [`osfs/vm/`](osfs/vm/README.md) | **`XVM`** bytecode tensor VM & `xvm train` uniting `XENO-OS` lazy paging, `XL` SIMD kernels, bound tile-skip, and `SPEAR` fast-slots |
+| [`osfs/vm/`](osfs/vm/README.md) | **`XVM`** bytecode tensor VM (`XVM v4`, unique to `xeno-osfs`) & `xvm train` — see [`docs/XVM_TAXONOMY.md`](docs/XVM_TAXONOMY.md) |
 
 ---
 
@@ -78,13 +80,24 @@ bash tests/osfs_xl_test.sh   # compares raw vs eager vs lazy stdio vs PROT_NONE/
 
 | Suite / Benchmark | Measured Output | Environment |
 | :--- | :--- | :--- |
-| **`tests/osfs_test.sh` (v2 + lazy forced)** | **`17 / 17 ✅` (`0` fails)**: GGUF BF16, raw BF16, `XN2G`, `XN27`, `statx`, `mmap`, `openat(dirfd)`, odd-aligned `XNF2`, 4 concurrent readers | Ubuntu CI + WSL `XenoUbuntu` |
-| **`tests/osfs_lazy_test.sh` (v3)** | **`25 / 25 ✅` (`0` fails)**: `128 MiB` `XN2G` + `64 MiB` `XNF2` capped at **`8 MiB`** peak memfd, `PROT_NONE`+`SIGSEGV` `shift=1`, `fopencookie`, `splice`/`sendfile`/`copy_file_range`, corrupted `XN2G` & OpenMP eager `XNF2` → **`EIO`** / **`SIGBUS`** (`0` crashes) | Ubuntu CI + WSL `XenoUbuntu` |
+| **`tests/osfs_test.sh` (v2 + lazy forced)** | **`17 / 17 ✅` (`0` fails)**: GGUF BF16, raw BF16, `XN2G`, `XN27`, `statx`, `mmap`, `openat(dirfd)`, odd-aligned `XNF2`, 4 concurrent readers | Local Xeon 2.0 GHz + Ubuntu CI |
+| **`tests/osfs_lazy_test.sh` (v3)** | **`25 / 25 ✅` (`0` fails)**: `128 MiB` `XN2G` (`22.98 MB`) + `64 MiB` `XNF2` (`97.58 MB`, **145.4% expansion** on synthetic `xenofs_genpack` exponents) capped at **`8 MiB`** peak memfd, `PROT_NONE`+`SIGSEGV` `shift=1`, `fopencookie`, `splice`/`sendfile`/`copy_file_range`, corruption → **`EIO`** / **`SIGBUS`** | Local Xeon 2.0 GHz + Ubuntu CI |
 | **`BIG=1` > RAM VFS** | **`4.4 GiB`** virtual `XNF2` scanned via `mmap` bit-exactly on **`3.5 GiB`** RAM host (`8 MiB` memfd cap); **`338 MB/s`** dense / **`1.7 GB/s`** sparse single-thread | WSL Sandbox |
-| **`tests/osfs_xl_test.sh` (`XL` in `XENO-OS`)** | `8 MiB` Gaussian BF16 (`16` tiles, `6.30 MB` `XNF2` = `75.13%`): `checksum=207.618113`, `out_hash=d60edc306db440b5` — **exact match** across raw, eager, lazy stdio, and lazy `mmap` | WSL `XenoUbuntu` + Windows `MinGW` |
-| **`osfs/win/test_xenofs.ps1` (Windows)** | **`PASS`**: `os.path.exists`, `os.stat().st_size`, `mmap.mmap`, `certutil -hashfile`, `XL-in-XENO-OS`, and `XVM` (`spiral` **`2.95×`** `100%`, `tiny_lm` **`1.41×`** `100%`) bit-exact | [CI #49662641739](https://github.com/bahira/xeno-osfs/actions/runs/49662641739) (`windows-latest`) |
-| **`tests/osfs_vm_test.sh` (`XVM` Linux)** | **`36 MiB`** virtual BF16 inside **`2 MiB`** window (**`18×`**) bit-exact (`out_hash=bfa993c06a5d2036`); bound-skip **`96/192` tiles** (`0` drift); `ACT` **`3.28×–43.53×`**; `xvm train` **`100.0%` Spiral (`1.25×`) + `100.0%` `tiny_lm` (`1.04×`, loss `2.7734→0.0003`)** | [CI #49662641739](https://github.com/bahira/xeno-osfs/actions/runs/49662641739) (`ubuntu-latest`) |
-| **`llama.cpp` under `XVM` (real model)** | `llama-perplexity` through the lazy VFS: PPL **`5273.5090` == plain** and `XENO-B243` **`5246.3676` == non-XVM** (exact); `smaps` peak **`1 376 288 kB` = `1 346 752 kB` anonymous + `29 536 kB` file-backed** - the model mapping stays inside the window; pure-mmap load **`34 MiB` vs `808 MiB`** eager (`sha256` identical) | [CI #50578067834](https://github.com/bahira/xeno/actions/runs/50578067834) (`ubuntu-latest`) |
+| **`64 MiB XNF2` (`sigma=0.02`, `75.13%`, win `8 MiB`)** | Raw: `4765 MB/s` `read1m`, `6628 MB/s` `mmap_seq`, `1.33 µs/op` `mmap_rand4k` · Lazy baseline: `758 MB/s` `read1m`, `550 MB/s` `mmap_seq`, `66.3 µs/op` `mmap_rand4k` (`VmHWM 16–41 MiB`) · `RA_UNITS=4`: **`980 MB/s`** `read1m` · `THP=1`: **`50.6 µs/op`** `mmap_rand4k` · `NT=1`: slower (`436 MB/s`) | Local Xeon 2.0 GHz |
+| **`tests/osfs_xl_test.sh` (`XL` in `XENO-OS`)** | `8 MiB` Gaussian BF16 (`16` tiles, `6.30 MB` `XNF2` = `75.13%`): `checksum=207.618113`, `out_hash=d60edc306db440b5` — **exact match** across raw, eager, lazy stdio, and lazy `mmap` | Local + WSL + Windows `MinGW` |
+| **`osfs/win/test_xenofs.ps1` (Windows)** | **`PASS`**: `os.path.exists`, `os.stat().st_size`, `mmap.mmap`, `certutil -hashfile`, `XL-in-XENO-OS`, and `XVM` (`spiral` `100%`, `tiny_lm` `100%`) bit-exact | [CI #49662641739](https://github.com/bahira/xeno-osfs/actions/runs/49662641739) (`windows-latest`) |
+| **`tests/osfs_vm_test.sh` (`XVM` Linux)** | **`36 MiB`** virtual BF16 (`28.36 MB` `XNF2` = `75.13%`) inside **`2 MiB`** window (**`18×`**) bit-exact; bound-skip **`96/192` tiles** (`0` drift); lazy `mmap` overhead `13×` vs raw `mmap` (`211–437 ms` vs `17–33 ms`); `xvm train` reads **tile 0 (`512 KiB`) once** before training a 64-sample adapter | Local Xeon 2.0 GHz + Ubuntu CI |
+| **`llama.cpp` under `XVM` (real model)** | `llama-perplexity` through the lazy VFS: PPL **`5273.5090` == plain** and `XENO-B243` **`5246.3676` == non-XVM** (exact); `smaps` peak **`1 376 288 kB` = `1 346 752 kB` anonymous + `29 536 kB` file-backed**; pure-mmap load **`34 MiB` vs `808 MiB`** eager (`sha256` identical) | [CI #50578067834](https://github.com/bahira/xeno/actions/runs/50578067834) (`ubuntu-latest`) |
+
+### Linux Compatibility Matrix (Measured under `LD_PRELOAD=osfs/libxenofs.so`)
+
+| Client / API | Result | Notes |
+| :--- | :--- | :--- |
+| C dynamic (`glibc`), Rust (dynamic `glibc`), Python `open`/`mmap` | **PASS** | Bit-exact |
+| `sha256sum`, `stat`, `ls -l`, `cat`, `dd`, `head`, `test -e/-f/-r/-w/-x`, `os.access`, `os.lstat` | **PASS** | `access`/`faccessat`/`lstat` hooked; read-only enforced |
+| `readv` / `preadv` / `fcntl64(F_DUPFD_CLOEXEC)` / `fork()` | **PASS** | Fixed on `fix/security-resync-and-hooks` (`pthread_atfork`) |
+| `realpath -e` | **FAIL** (`ENOENT`) | Not interposed |
+| C `-static`, **Go** (`os.Stat`/`os.ReadFile`) | **FAIL** (`ENOENT`) | Direct syscalls bypass `LD_PRELOAD` |
 
 Full verbatim GitHub Actions outputs (Linux & Windows runners) are snapshotted in [`docs/CI.md`](docs/CI.md).
 
@@ -92,11 +105,14 @@ Full verbatim GitHub Actions outputs (Linux & Windows runners) are snapshotted i
 
 ## Honest Limits
 
-- **Not a kernel filesystem:** Applications compiled with `-static` or issuing raw syscalls directly (e.g., bare-metal `llm.asm`) bypass `LD_PRELOAD` and Win32 IAT hooks ([`docs/XENO_OS_llm_asm.md`](https://github.com/bahira/xeno/blob/main/docs/XENO_OS_llm_asm.md)).
-- **Windows vs Linux residency model:** Only Linux (`libxenofs.so`) implements bounded FIFO `FALLOC_FL_PUNCH_HOLE` + `PROT_NONE`/`SIGSEGV` eviction; Windows lazily decodes `XNF2` blocks on `ReadFile` and materializes on `CreateFileMapping` (`ProjFS` is unimplemented because it requires admin rights).
-- **Random-access overhead:** Sequential scans decode each block once (`338 MB/s`–`1.7 GB/s`); uncached random small reads re-decode `32 KiB` (`XNF2`) or `2 MiB` (`XN2G`) units per miss.
-- **`fileno()` on lazy stdio:** `fileno()` is interposed and returns the underlying `memfd` (the fd is a real file-backed descriptor), so consumers that call `posix_fadvise(fileno(f))` then `mmap(fileno(f))` work - `llama.cpp` does exactly this. stdio reads still go through the `fopencookie` path rather than the fd itself.
-- **Writable `mmap` (`PROT_WRITE`):** Forces eager materialization on Linux.
+- **Not a kernel filesystem:** Applications compiled with `-static`, **Go** binaries, or programs issuing raw syscalls directly (e.g., bare-metal `llm.asm`) bypass `LD_PRELOAD` and Win32 IAT hooks.
+- **Windows vs Linux residency model:** Only Linux (`libxenofs.so`) implements bounded FIFO/LFU `FALLOC_FL_PUNCH_HOLE` + `PROT_NONE`/`SIGSEGV` eviction; Windows (`xenofs_win.c`) supports only `XN27` and `XNF2` (not `XN2G`/`XNFS v1`), allocates a full `orig`-byte temporary file in `%TEMP%` on disk, and decodes the mapped range on `CreateFileMapping` (`ProjFS` is unimplemented because it requires admin rights).
+- **Compression ratio depends on data distribution:** Realistic BF16 weights (`sigma=0.02`) compress to **`75.13%`**, whereas high-exception synthetic streams (e.g., `tests/xenofs_genpack.c` `xnf2-gauss`) expand to **`145.4%`** (up to `~2.25×` worst case at 3 B/exception).
+- **Random-access & fault overhead:** Sequential `read1m` reaches `758–980 MB/s` (`RA_UNITS=4`), while `mmap` fault-driven random 4 KiB reads cost **`50.6–66.3 µs/op`** (`~38–50×` slower than hot page cache `1.33 µs/op`) and `XVM` lazy `mmap` adds `~13×` wall-time overhead over raw `mmap`.
+- **`spear_fast` activations:** `osfs/xl_bridge/xl_runtime.h` implements `spear_fast` `silu`/`gelu`/`mish`/`softplus` as **shifted ReLUs** (e.g., `1.016356 * max(0, x) - 0.1584898`) and `sigmoid` as an unbounded rational approximation (`[-0.119, +1.119]`), so `spear_fast != xl_exact`.
+- **`fileno()` on lazy stdio:** `fileno()` is interposed and returns the underlying `O_RDONLY` `memfd`, so consumers that call `posix_fadvise(fileno(f))` then `mmap(fileno(f))` work (`llama.cpp` does this). stdio reads still go through `fopencookie`.
+- **Writable `mmap` (`PROT_WRITE`):** Forces eager materialization on Linux (`MAP_PRIVATE` only; `MAP_SHARED | PROT_WRITE` fails `EACCES` on `O_RDONLY` fd).
+- **Terminology:** `XVM` has 4 distinct meanings across `bahira` repos — see [`docs/XVM_TAXONOMY.md`](docs/XVM_TAXONOMY.md).
 
 ---
 

@@ -27,9 +27,7 @@
     .type   xeno_v7_dec_blk_asm, @function
 /* rdi = in, rsi = wo                                                      */
 xeno_v7_dec_blk_asm:
-    vmovdqu     xmm0, [rdi]              /* lut16 = entete (16 premiers octets)   */
-    vinserti128 ymm4, ymm4, xmm0, 0      /* lut 8-lane (dup bas puis vpermq)       */
-    vpermq      ymm4, ymm4, 0x44
+    vbroadcasti128 ymm4, [rdi]           /* lut16 broadcasted to both 128-bit lanes (no false dep) */
     vmovdqa     xmm5, [rip+.Lm0f]        /* 0x0F x16                              */
     vmovdqa     ymm6, [rip+.Lm80]        /* 0x0080 x16                            */
     vmovdqa     ymm7, [rip+.Lm7f]        /* 0x007F x16                            */
@@ -37,19 +35,16 @@ xeno_v7_dec_blk_asm:
     lea         rcx, [rdx+8192]          /* sm   = nib + 16384/2                  */
     xor         r8d, r8d                 /* i = 0 (index mots)                    */
     xor         r11d, r11d               /* i/2 (index octets de nibbles)         */
+    .p2align 5
 .Lloop:
     vmovdqu     xmm1, [rdx+r11]          /* nb (16 octets de nibbles = 32 mots)   */
-    vmovdqa     xmm2, xmm1
-    vpsrlw      xmm2, xmm2, 4
+    vpsrlw      xmm2, xmm1, 4
     vpand       xmm2, xmm2, xmm5         /* nibbles hauts                         */
-    vpand       xmm1, xmm1, xmm5         /* nibbles bas                           */
-    vinserti128 ymm1, ymm1, xmm1, 0      /* lane 0 = nibbles bas (lane 1 écrasée) */
+    vpand       xmm1, xmm1, xmm5         /* nibbles bas (lane 0 déjà en place)    */
     vinserti128 ymm1, ymm1, xmm2, 1      /* ymm1 = [lo | hi]                      */
     vpshufb     ymm1, ymm4, ymm1         /* e32 = LUT[caractère] 8-lane           */
-    vmovdqu     ymm2, [rcx+r8]           /* s32 (32 octets mantisse haute)        */
-    vpmovzxbw   ymm3,  xmm2              /* sl = s32.lo -> u16                    */
-    vextracti128 xmm8, ymm2, 1
-    vpmovzxbw   ymm9,  xmm8              /* sh = s32.hi -> u16                    */
+    vpmovzxbw   ymm3, [rcx+r8]           /* sl = sm[i..i+15] -> u16               */
+    vpmovzxbw   ymm9, [rcx+r8+16]        /* sh = sm[i+16..i+31] -> u16            */
     vpmovzxbw   ymm10, xmm1              /* el = e32.lo -> u16                    */
     vextracti128 xmm11, ymm1, 1
     vpmovzxbw   ymm12, xmm11             /* eh = e32.hi -> u16                    */

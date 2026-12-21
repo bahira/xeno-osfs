@@ -82,14 +82,16 @@ static inline size_t xeno_enc_m1(const uint8_t *in, size_t N, uint8_t *out) {
     for(size_t i=0;i<N;i++){ uint8_t b=in[i]; if(!pr[b]){ pr[b]=1; if(++K>16) return 0; } }
     uint8_t al[16], mp[256]={0}; int idx=0;
     for(int s=0;s<256;s++) if(pr[s]){ al[idx]=(uint8_t)s; mp[s]=(uint8_t)idx; idx++; }
-    if(!idx) return 0; out[0]=(uint8_t)idx; memcpy(out+1,al,(size_t)idx); if(idx==1) return 1+(size_t)idx;
+    if(!idx) return 0;
+    out[0]=(uint8_t)idx; memcpy(out+1,al,(size_t)idx); if(idx==1) return 1+(size_t)idx;
     uint16_t *cf=malloc(4096*16*2), *ct=malloc(4096*2);
     if(!cf || !ct){ free(cf); free(ct); return 0; }
     for(int c=0;c<4096;c++){ for(int k=0;k<idx;k++) cf[c*16+k]=1; ct[c]=(uint16_t)idx; }
     XenoRangeEnc rc; xrc_enc_init(&rc, out+1+idx); uint32_t ctx=0;
     for(size_t i=0;i<N;i++){
         int s=mp[in[i]]; uint16_t *f=&cf[ctx*16]; uint32_t tot=ct[ctx], cum=0;
-        for(int k=0;k<s;k++) cum+=f[k]; xrc_enc_sym(&rc,cum,f[s],tot);
+        for(int k=0;k<s;k++) cum+=f[k];
+        xrc_enc_sym(&rc,cum,f[s],tot);
         f[s]+=8; ct[ctx]+=8; if(ct[ctx]>=16384){ uint16_t nt=0; for(int k=0;k<idx;k++){f[k]=(f[k]>>1)|1;nt+=f[k];} ct[ctx]=nt; }
         ctx=((ctx<<4)|(uint32_t)s)&0xFFFu;
     }
@@ -114,7 +116,8 @@ static inline void xeno_dec_m1(const uint8_t *in, size_t clen, size_t N, uint8_t
 
 // --- 3. Mode 4: Xeno-BWT (LZP + Cyclic BWT + MTF + RUNA/RUNB + Escape-15) ---
 static inline size_t xeno_lzp_enc(const uint8_t *in, size_t N, uint8_t *out, uint8_t *esc_out) {
-    if(N<64) return 0; uint32_t cnt[256]={0}; for(size_t i=0;i<N;i++) cnt[in[i]]++;
+    if(N<64) return 0;
+    uint32_t cnt[256]={0}; for(size_t i=0;i<N;i++) cnt[in[i]]++;
     uint8_t esc=0; for(int s=1;s<256;s++) if(cnt[s]<cnt[esc]) esc=(uint8_t)s; *esc_out=esc;
     int32_t *ht=malloc(65536*4); if(!ht) return 0; memset(ht,-1,65536*4); size_t pos=0;
     for(size_t i=0;i<4;i++){ uint8_t b=in[i]; out[pos++]=b; if(b==esc) out[pos++]=0; }
@@ -149,7 +152,8 @@ static inline uint32_t xeno_bwt_fwd(const uint8_t *in, size_t N, uint8_t *out) {
     int32_t *sa=malloc(N*4),*rk=malloc(N*4),*tmp=malloc(N*4),*nrk=malloc(N*4),*cnt=malloc((N>256?N:256)*4);
     if(!sa||!rk||!tmp||!nrk||!cnt){ free(sa); free(rk); free(tmp); free(nrk); free(cnt); return 0; }
     memset(cnt,0,256*4); for(size_t i=0;i<N;i++){ rk[i]=in[i]; cnt[in[i]]++; }
-    for(int i=1;i<256;i++) cnt[i]+=cnt[i-1]; for(int64_t i=(int64_t)N-1;i>=0;i--) sa[--cnt[rk[i]]]=(int32_t)i;
+    for(int i=1;i<256;i++) cnt[i]+=cnt[i-1];
+    for(int64_t i=(int64_t)N-1;i>=0;i--) sa[--cnt[rk[i]]]=(int32_t)i;
     int32_t cls=256;
     for(size_t k=1;k<N;k<<=1){
         for(size_t i=0;i<N;i++){ int32_t p=sa[i]-(int32_t)k; if(p<0) p+=(int32_t)N; tmp[i]=p; }
@@ -204,13 +208,15 @@ static inline int xeno_dec_m4_b(const uint8_t *in, size_t clen, size_t cap, uint
     size_t oi=0; int pend=-1;
     while(oi<sn){ int sym; if(pend>=0){sym=pend;pend=-1;} else XRD16(sym);
         if(sym==0||sym==1){ size_t run=0,w=1; while(sym==0||sym==1){ run+=(size_t)(sym+1)*w; w<<=1; if(oi+run>=sn){sym=-1;break;} XRD16(sym); }
-            if(sym>=0) pend=sym; memset(bwt+oi,mtf[0],run); oi+=run;
+            if(sym>=0) pend=sym;
+            memset(bwt+oi,mtf[0],run); oi+=run;
         } else { int idx; if(sym<=14) idx=sym-1; else { int hi,lo; XRD16(hi); XRD16(lo); idx=((hi<<4)|lo)+14; }
             uint8_t b=mtf[idx]; memmove(mtf+1,mtf,(size_t)idx); mtf[0]=b; bwt[oi++]=b; }
     }
     #undef XRD16
     if(ul){ uint8_t *lo=malloc(sn+16); if(!lo){ free(bwt); return 0; } xeno_bwt_inv(bwt,sn,pidx,lo); xeno_lzp_dec(lo,sn,esc,out,cap); free(lo); }
-    else xeno_bwt_inv(bwt,sn,pidx,out); free(bwt);
+    else xeno_bwt_inv(bwt,sn,pidx,out);
+    free(bwt);
     return 1;
 }
 static inline void xeno_dec_m4(const uint8_t *in, size_t clen, uint8_t *out) { (void)xeno_dec_m4_b(in, clen, SIZE_MAX, out); }
@@ -304,7 +310,8 @@ static inline void xeno_tans10_decomp_b(const uint8_t *in, size_t ilen, size_t N
     // inside the allocation (ASan-clean); only the valid stream is decoded.
     size_t total=(size_t)total64, loff=0;
     uint8_t *pad=(uint8_t*)malloc(total + N/2 + 16); if(!pad) return;
-    if(total) memcpy(pad,cur,total); memset(pad+total,0,8);
+    if(total) memcpy(pad,cur,total);
+    memset(pad+total,0,8);
     for(int l=0;l<8;l++){ ptrs[l]=pad+loff; loff+=lens[l]; st[l]=hdrs[l]&0x3FF; bp[l]=(hdrs[l]>>11)&7; }
     size_t ln=N/8, step=0;
     while(step+5<=ln){
@@ -403,7 +410,8 @@ static inline int xeno_dec_m5_b(const uint8_t *in, size_t plen, size_t n, float 
 }
 static inline void xeno_dec_m5(const uint8_t *in, size_t n, float *xo, uint8_t *wk) { (void)xeno_dec_m5_b(in, SIZE_MAX, n, xo, wk); }
 static inline uint32_t xeno_detect_w(const uint8_t *img, size_t N) {
-    if(N%3!=0||N<192) return 0; size_t np=N/3; static const uint32_t cw[]={32,48,64,96,128,160,192,256,320,384,512,640,768,1024};
+    if(N%3!=0||N<192) return 0;
+    size_t np=N/3; static const uint32_t cw[]={32,48,64,96,128,160,192,256,320,384,512,640,768,1024};
     uint32_t bw=0; double bs=1e18;
     for(size_t ci=0;ci<14;ci++){ uint32_t W=cw[ci]; if(np%W!=0||np/W<8) continue; size_t H=np/W,my=H>32?32:H; uint64_t dv=0,cnt=0; for(size_t y=1;y<my;y++) for(size_t x=0;x<W;x++){ dv+=abs((int)img[3*(y*W+x)+1]-(int)img[3*((y-1)*W+x)+1]); cnt++; } double sc=(double)dv/cnt; if(sc<bs){bs=sc;bw=W;} }
     return (bs<25.0)?bw:0;

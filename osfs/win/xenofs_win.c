@@ -43,25 +43,61 @@ typedef struct xent {
     uint64_t xsz, orig, nblk, shift;
     uint8_t *done;            // one bit per decoded block
     uint8_t *view;            // mapped temp file (orig bytes)
+    LONG refs;                // protected by g_elock (list holds 1 ref)
     CRITICAL_SECTION cs;
 } xent;
 static xent *g_ents;
 static CRITICAL_SECTION g_elock;
 
-static xent *ent_find(HANDLE h)
+static xent *ent_acquire(HANDLE h)
 {
     xent *e;
     EnterCriticalSection(&g_elock);
-    for (e = g_ents; e; e = e->next) if (e->h == h) break;
+    for (e = g_ents; e; e = e->next) {
+        if (e->h == h) { e->refs++; break; }
+    }
     LeaveCriticalSection(&g_elock);
     return e;
+}
+
+static void ent_release(xent *e)
+{
+    if (!e) return;
+    int destroy = 0;
+    EnterCriticalSection(&g_elock);
+    if (--e->refs == 0) destroy = 1;
+    LeaveCriticalSection(&g_elock);
+    if (destroy) {
+        UnmapViewOfFile(e->view);
+        UnmapViewOfFile((void *)e->xbuf);
+        DeleteCriticalSection(&e->cs);
+        free(e->done); free(e);
+    }
+}
+
+static int v7_blk_safe_win(const uint8_t *xbuf, uint64_t o, uint64_t xsz)
+{
+    const uint64_t min_blk = (uint64_t)sizeof(XenoV7Hdr) + (XENO_V7_BLK / 2) + XENO_V7_BLK;
+    if (o > xsz || xsz - o < min_blk) return 0;
+    const XenoV7Hdr *h = (const XenoV7Hdr *)(xbuf + o);
+    if (h->n_exc > XENO_V7_BLK) return 0;
+    if (h->n_exc > 0) {
+        if ((uint64_t)h->exc_off < min_blk) return 0;
+        uint64_t end = o + (uint64_t)h->exc_off + (uint64_t)h->n_exc * sizeof(XenoV7Exc);
+        if (end < o || end > xsz) return 0;
+        const XenoV7Exc *exc = (const XenoV7Exc *)(xbuf + o + h->exc_off);
+        for (uint32_t k = 0; k < h->n_exc; k++) {
+            if (exc[k].idx >= XENO_V7_BLK) return 0;
+        }
+    }
+    return 1;
 }
 
 static void lazy_fill(xent *e, uint64_t off, uint64_t n)
 {
     const uint64_t B = (uint64_t)XENO_V7_BLK * 2; // decoded bytes per block
     if (!n || off >= e->orig) return;
-    if (off + n > e->orig) n = e->orig - off;
+    if (n > e->orig - off) n = e->orig - off;
     uint64_t first = off > e->shift ? (off - e->shift) / B : 0;
     uint64_t last = (off + n - 1) > e->shift ? (off + n - 1 - e->shift) / B : 0;
     if (last >= e->nblk) last = e->nblk - 1;
@@ -69,10 +105,11 @@ static void lazy_fill(xent *e, uint64_t off, uint64_t n)
     for (uint64_t b = first; b <= last; b++) {
         if (e->done[b >> 3] & (1u << (b & 7))) continue;
         uint64_t o; memcpy(&o, e->xbuf + 24 + b * 8, 8);
-        if (o >= e->xsz) break; // corrupt: leave zeros (header was validated, offsets re-checked here)
+        if (!v7_blk_safe_win(e->xbuf, o, e->xsz)) break; // corrupt: stop cleanly without OOB read/write
         uint16_t tmp[XENO_V7_BLK];
         xeno_v7_dec_blk(e->xbuf + o, tmp);
         uint64_t at = e->shift + b * B;
+        if (at >= e->orig) break;
         size_t wn = (size_t)((e->orig - at) / 2); if (wn > XENO_V7_BLK) wn = XENO_V7_BLK;
         memcpy(e->view + at, tmp, wn * 2);
         e->done[b >> 3] |= (uint8_t)(1u << (b & 7));
@@ -97,7 +134,8 @@ static void logw(const char *what, LPCWSTR name, DWORD acc, DWORD disp, DWORD er
     char nb[MAX_PATH * 2] = "?";
     if (name) WideCharToMultiByte(CP_ACP, 0, name, -1, nb, sizeof(nb), NULL, NULL);
     char line[1200]; int n = snprintf(line, sizeof(line), "%s acc=%08lx disp=%lu err=%lu served=%d %s\r\n", what, acc, disp, err, served, nb);
-    if (!getenv("XENOFS_LOG")) return;
+    if (n <= 0) return;
+    if ((size_t)n >= sizeof(line)) n = (int)(sizeof(line) - 1);
     if (logh == NULL) logh = real_cfa("xenofs.log", GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (logh == NULL || logh == INVALID_HANDLE_VALUE) return;
     DWORD wr; SetFilePointer(logh, 0, NULL, FILE_END);
@@ -129,7 +167,7 @@ static int xeno_stat_w(LPCWSTR path, uint64_t *orig_out, wchar_t *xp_out, size_t
             uint8_t ver = hdr[4], shift = hdr[5];
             uint64_t nblk = 0; memcpy(&orig, hdr + 8, 8); memcpy(&nblk, hdr + 16, 8);
             uint64_t xsz = (uint64_t)sz.QuadPart, tab = 24 + nblk * 8;
-            if (!(ver == 2 && shift <= 1 && nblk > 0 && nblk <= xsz / 8 && xsz >= tab + 1 &&
+            if (!(ver == 2 && shift <= 1 && nblk > 0 && nblk <= (xsz - 24) / 8 && xsz >= tab + 1 &&
                   ((orig - shift) & 1) == 0 &&
                   orig > shift + (nblk - 1) * ((uint64_t)XENO_V7_BLK * 2) &&
                   orig <= shift + nblk * ((uint64_t)XENO_V7_BLK * 2) && orig <= (63ULL << 30)))
@@ -179,7 +217,7 @@ static HANDLE try_xeno_w(LPCWSTR path)
                 tab = 24 + nblk * 8;
             }
             if (cm) real_ch(cm);
-            if (!xb || !(ver == 2 && shift <= 1 && nblk > 0 && nblk <= xsz / 8 && xsz >= tab + 1 &&
+            if (!xb || !(ver == 2 && shift <= 1 && nblk > 0 && nblk <= (xsz - 24) / 8 && xsz >= tab + 1 &&
                   ((orig - shift) & 1) == 0 &&
                   orig > shift + (nblk - 1) * ((uint64_t)XENO_V7_BLK * 2) &&
                   orig <= shift + nblk * ((uint64_t)XENO_V7_BLK * 2) && orig <= (63ULL << 30))) {
@@ -200,7 +238,7 @@ static HANDLE try_xeno_w(LPCWSTR path)
             if (e) { e->done = calloc((size_t)(nblk / 8 + 1), 1); if (!e->done) { free(e); e = NULL; } }
             if (e) {
                 e->h = th; e->xbuf = xb; e->xsz = xsz; e->orig = orig; e->nblk = nblk; e->shift = shift;
-                e->view = tv; InitializeCriticalSection(&e->cs);
+                e->view = tv; e->refs = 1; InitializeCriticalSection(&e->cs);
                 if (shift) tv[0] = xb[tab];
                 EnterCriticalSection(&g_elock); e->next = g_ents; g_ents = e; LeaveCriticalSection(&g_elock);
                 SetFilePointer(th, 0, NULL, FILE_BEGIN);
@@ -211,6 +249,8 @@ static HANDLE try_xeno_w(LPCWSTR path)
             UnmapViewOfFile((void *)xb);
             continue;
         }
+        // XN27 eager path uses single DWORD ReadFile/WriteFile calls: guard against >4 GiB truncation
+        if ((uint64_t)sz.QuadPart > 0xFFFFFFFFULL) { real_ch(h); continue; }
         uint8_t *in = malloc((size_t)sz.QuadPart); DWORD rd2 = 0;
         SetFilePointer(h, 0, NULL, FILE_BEGIN);
         if (!in || !real_rf(h, in, (DWORD)sz.QuadPart, &rd2, NULL) || rd2 != (DWORD)sz.QuadPart) { free(in); real_ch(h); continue; }
@@ -219,8 +259,13 @@ static HANDLE try_xeno_w(LPCWSTR path)
         uint64_t on = 0; uint8_t *out = NULL;
         if (!memcmp(in, "XN27", 4)) {
             uint8_t mb = in[4] & 0x7F;
-            if (in[4] & 0x80) memcpy(&on, in + 5, 8); else { uint32_t o32; memcpy(&o32, in + 5, 4); on = o32; }
-            if ((mb == 0 && on > rd) || on > (63ULL << 30)) { free(in); continue; }
+            if (in[4] & 0x80) {
+                if (rd < 13) { free(in); continue; }
+                memcpy(&on, in + 5, 8);
+            } else {
+                uint32_t o32; memcpy(&o32, in + 5, 4); on = o32;
+            }
+            if ((mb == 0 && on > rd) || on == 0 || on > 0xFFFFFFFFULL) { free(in); continue; }
             out = malloc((size_t)on + 64);
             size_t got = out ? xeno_decompress_auto(in, rd, out) : 0;
             if (!out || got != on) { free(in); free(out); continue; }
@@ -234,7 +279,7 @@ static HANDLE try_xeno_w(LPCWSTR path)
         if (th == INVALID_HANDLE_VALUE) { free(out); DeleteFileW(tmppath); continue; }
         DWORD wr = 0; BOOL ok = WriteFile(th, out, (DWORD)on, &wr, NULL);
         free(out);
-        if (!ok || wr != on) { real_ch(th); continue; }
+        if (!ok || wr != (DWORD)on) { real_ch(th); continue; }
         SetFilePointer(th, 0, NULL, FILE_BEGIN);
         return th; // DELETE_ON_CLOSE: disappears when the client closes it
     }
@@ -246,13 +291,15 @@ static HANDLE WINAPI hook_CreateFileW(LPCWSTR name, DWORD acc, DWORD share, LPSE
 {
     logw("E", name, acc, disp, 0, 0);
     HANDLE h = real_cfw(name, acc, share, sa, disp, flags, tmpl);
-    logw("R", name, acc, disp, GetLastError(), 0);
+    DWORD err = GetLastError();
+    logw("R", name, acc, disp, err, 0);
     DWORD wr_bits = GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE;
-    if (h == INVALID_HANDLE_VALUE && name && !(acc & wr_bits) && disp == OPEN_EXISTING) {
+    if (h == INVALID_HANDLE_VALUE && err == ERROR_FILE_NOT_FOUND && name && !(acc & wr_bits) && disp == OPEN_EXISTING) {
         HANDLE t = try_xeno_w(name);
         if (t != INVALID_HANDLE_VALUE) { logw("W", name, acc, disp, 0, 1); SetLastError(ERROR_SUCCESS); return t; }
     }
-    logw("W", name, acc, disp, GetLastError(), 0);
+    SetLastError(err);
+    logw("W", name, acc, disp, err, 0);
     return h;
 }
 
@@ -260,45 +307,52 @@ static HANDLE WINAPI hook_CreateFileA(LPCSTR name, DWORD acc, DWORD share, LPSEC
                                       DWORD disp, DWORD flags, HANDLE tmpl)
 {
     HANDLE h = real_cfa(name, acc, share, sa, disp, flags, tmpl);
+    DWORD err = GetLastError();
     DWORD wr_bits = GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE;
-    if (h == INVALID_HANDLE_VALUE && name && !(acc & wr_bits) && disp == OPEN_EXISTING) {
+    if (h == INVALID_HANDLE_VALUE && err == ERROR_FILE_NOT_FOUND && name && !(acc & wr_bits) && disp == OPEN_EXISTING) {
         wchar_t w[MAX_PATH * 2];
         if (MultiByteToWideChar(CP_ACP, 0, name, -1, w, MAX_PATH * 2) > 0) {
             HANDLE t = try_xeno_w(w);
             if (t != INVALID_HANDLE_VALUE) { SetLastError(ERROR_SUCCESS); return t; }
         }
     }
+    SetLastError(err);
     return h;
 }
 
 static DWORD WINAPI hook_GetFileAttributesW(LPCWSTR name)
 {
     DWORD a = real_gfaw(name);
-    if (a == INVALID_FILE_ATTRIBUTES && xeno_stat_w(name, NULL, NULL, 0)) {
+    DWORD err = GetLastError();
+    if (a == INVALID_FILE_ATTRIBUTES && err == ERROR_FILE_NOT_FOUND && xeno_stat_w(name, NULL, NULL, 0)) {
         SetLastError(ERROR_SUCCESS);
         return FILE_ATTRIBUTE_NORMAL;
     }
+    SetLastError(err);
     return a;
 }
 
 static DWORD WINAPI hook_GetFileAttributesA(LPCSTR name)
 {
     DWORD a = real_gfaa(name);
-    if (a == INVALID_FILE_ATTRIBUTES && name) {
+    DWORD err = GetLastError();
+    if (a == INVALID_FILE_ATTRIBUTES && err == ERROR_FILE_NOT_FOUND && name) {
         wchar_t w[MAX_PATH * 2];
         if (MultiByteToWideChar(CP_ACP, 0, name, -1, w, MAX_PATH * 2) > 0 && xeno_stat_w(w, NULL, NULL, 0)) {
             SetLastError(ERROR_SUCCESS);
             return FILE_ATTRIBUTE_NORMAL;
         }
     }
+    SetLastError(err);
     return a;
 }
 
 static BOOL WINAPI hook_GetFileAttributesExW(LPCWSTR name, GET_FILEEX_INFO_LEVELS level, LPVOID info)
 {
     if (real_gfaew(name, level, info)) return TRUE;
+    DWORD err = GetLastError();
     uint64_t orig = 0; wchar_t xp[MAX_PATH * 2];
-    if (level == GetFileExInfoStandard && info && xeno_stat_w(name, &orig, xp, MAX_PATH * 2)) {
+    if (err == ERROR_FILE_NOT_FOUND && level == GetFileExInfoStandard && info && xeno_stat_w(name, &orig, xp, MAX_PATH * 2)) {
         WIN32_FILE_ATTRIBUTE_DATA *fad = (WIN32_FILE_ATTRIBUTE_DATA *)info;
         if (!real_gfaew(xp, GetFileExInfoStandard, fad)) memset(fad, 0, sizeof *fad);
         fad->dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
@@ -307,28 +361,32 @@ static BOOL WINAPI hook_GetFileAttributesExW(LPCWSTR name, GET_FILEEX_INFO_LEVEL
         SetLastError(ERROR_SUCCESS);
         return TRUE;
     }
+    SetLastError(err);
     return FALSE;
 }
 
 static BOOL WINAPI hook_GetFileAttributesExA(LPCSTR name, GET_FILEEX_INFO_LEVELS level, LPVOID info)
 {
     if (real_gfaea(name, level, info)) return TRUE;
-    if (level == GetFileExInfoStandard && info && name) {
+    DWORD err = GetLastError();
+    if (err == ERROR_FILE_NOT_FOUND && level == GetFileExInfoStandard && info && name) {
         wchar_t w[MAX_PATH * 2];
         if (MultiByteToWideChar(CP_ACP, 0, name, -1, w, MAX_PATH * 2) > 0)
             return hook_GetFileAttributesExW(w, level, info);
     }
+    SetLastError(err);
     return FALSE;
 }
 
 static HANDLE WINAPI hook_CreateFileMappingW(HANDLE hFile, LPSECURITY_ATTRIBUTES sa, DWORD flProtect,
                                              DWORD maxHi, DWORD maxLo, LPCWSTR name)
 {
-    xent *e = ent_find(hFile);
+    xent *e = ent_acquire(hFile);
     if (e) {
         uint64_t req = ((uint64_t)maxHi << 32) | (uint64_t)maxLo;
         uint64_t len = (req && req < e->orig) ? req : e->orig;
         lazy_fill(e, 0, len);
+        ent_release(e);
     }
     return real_cfmw(hFile, sa, flProtect, maxHi, maxLo, name);
 }
@@ -336,24 +394,28 @@ static HANDLE WINAPI hook_CreateFileMappingW(HANDLE hFile, LPSECURITY_ATTRIBUTES
 static HANDLE WINAPI hook_CreateFileMappingA(HANDLE hFile, LPSECURITY_ATTRIBUTES sa, DWORD flProtect,
                                              DWORD maxHi, DWORD maxLo, LPCSTR name)
 {
-    xent *e = ent_find(hFile);
+    xent *e = ent_acquire(hFile);
     if (e) {
         uint64_t req = ((uint64_t)maxHi << 32) | (uint64_t)maxLo;
         uint64_t len = (req && req < e->orig) ? req : e->orig;
         lazy_fill(e, 0, len);
+        ent_release(e);
     }
     return real_cfma(hFile, sa, flProtect, maxHi, maxLo, name);
 }
 
 static BOOL WINAPI hook_ReadFile(HANDLE h, LPVOID buf, DWORD n, LPDWORD rd, LPOVERLAPPED ov)
 {
-    xent *e = ent_find(h);
-    if (e && n) {
-        LARGE_INTEGER li; li.QuadPart = 0;
-        uint64_t off;
-        if (ov) off = (uint64_t)ov->Offset | ((uint64_t)ov->OffsetHigh << 32);
-        else { SetFilePointerEx(h, li, &li, FILE_CURRENT); off = (uint64_t)li.QuadPart; }
-        lazy_fill(e, off, n);
+    xent *e = ent_acquire(h);
+    if (e) {
+        if (n) {
+            LARGE_INTEGER li; li.QuadPart = 0;
+            uint64_t off;
+            if (ov) off = (uint64_t)ov->Offset | ((uint64_t)ov->OffsetHigh << 32);
+            else { SetFilePointerEx(h, li, &li, FILE_CURRENT); off = (uint64_t)li.QuadPart; }
+            lazy_fill(e, off, n);
+        }
+        ent_release(e);
     }
     return real_rf(h, buf, n, rd, ov);
 }
@@ -366,12 +428,7 @@ static BOOL WINAPI hook_CloseHandle(HANDLE h)
     while (*p) { if ((*p)->h == h) { e = *p; *p = e->next; break; } p = &(*p)->next; }
     LeaveCriticalSection(&g_elock);
     BOOL r = real_ch(h);
-    if (e) {
-        UnmapViewOfFile(e->view);
-        UnmapViewOfFile((void *)e->xbuf);
-        DeleteCriticalSection(&e->cs);
-        free(e->done); free(e);
-    }
+    if (e) ent_release(e);
     return r;
 }
 

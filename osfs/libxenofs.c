@@ -132,7 +132,8 @@ static int dec_m4_wk(const uint8_t *in, size_t clen, size_t cap, uint8_t *out, u
         if (sym == 0 || sym == 1) { size_t run = 0, w = 1; while (sym == 0 || sym == 1) { run += (size_t)(sym+1)*w; w <<= 1; if (oi+run >= sn) { sym = -1; break; } XRD16W(sym); }
             if (sym >= 0) pend = sym;
             if (run > sn - oi) return 0;
-            memset(bwt+oi, mtf[0], run); oi += run; }
+            memset(bwt+oi, mtf[0], run);
+            oi += run; }
         else { int idx; if (sym <= 14) idx = sym-1; else { int hi, lo2; XRD16W(hi); XRD16W(lo2); idx = ((hi<<4)|lo2)+14; if (idx > 255) return 0; }
             uint8_t b = mtf[idx]; memmove(mtf+1, mtf, (size_t)idx); mtf[0] = b; bwt[oi++] = b; } }
     #undef XRD16W
@@ -200,9 +201,8 @@ typedef struct region {
 static entry_t *g_tab[MAX_ENTRIES];
 static region_t *g_regions = NULL;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_once_t g_atfork_once = PTHREAD_ONCE_INIT;
 static struct sigaction g_old_segv, g_old_bus;
-static int g_segv_installed = 0;
+static pthread_once_t g_segv_once = PTHREAD_ONCE_INIT;
 // garde-faute de décodage : les décodeurs du core sont optimisés vitesse, sans vérif de bornes.
 // Un conteneur corrompu ne doit pas tuer l'app : faute pendant unit_decode -> siglongjmp -> EIO.
 static __thread sigjmp_buf *tl_guard __attribute__((tls_model("initial-exec")));
@@ -250,20 +250,53 @@ static ssize_t (*real_copy_file_range)(int, off64_t *, int, off64_t *, size_t, u
 static void atfork_prepare(void);
 static void atfork_parent(void);
 static void atfork_child(void);
-static void register_atfork(void) { pthread_atfork(atfork_prepare, atfork_parent, atfork_child); }
 
-#define HOOK(f) if(!real_##f) real_##f = dlsym(RTLD_NEXT, #f);
+static pthread_once_t g_hooks_once = PTHREAD_ONCE_INIT;
+
+static void init_hooks_once(void) {
+    real_open = dlsym(RTLD_NEXT, "open");
+    real_open64 = dlsym(RTLD_NEXT, "open64");
+    real_openat = dlsym(RTLD_NEXT, "openat");
+    real_openat64 = dlsym(RTLD_NEXT, "openat64");
+    real_fopen = dlsym(RTLD_NEXT, "fopen");
+    real_fopen64 = dlsym(RTLD_NEXT, "fopen64");
+    real_read = dlsym(RTLD_NEXT, "read");
+    real_readv = dlsym(RTLD_NEXT, "readv");
+    real_preadv = dlsym(RTLD_NEXT, "preadv");
+    real_preadv64 = dlsym(RTLD_NEXT, "preadv64");
+    real_pread64 = dlsym(RTLD_NEXT, "pread64");
+    real_write = dlsym(RTLD_NEXT, "write");
+    real_pwrite = dlsym(RTLD_NEXT, "pwrite");
+    real_pwrite64 = dlsym(RTLD_NEXT, "pwrite64");
+    real_ftruncate = dlsym(RTLD_NEXT, "ftruncate");
+    real_ftruncate64 = dlsym(RTLD_NEXT, "ftruncate64");
+    real_fdopen = dlsym(RTLD_NEXT, "fdopen");
+    real_close = dlsym(RTLD_NEXT, "close");
+    real_mmap = dlsym(RTLD_NEXT, "mmap");
+    real_mmap64 = dlsym(RTLD_NEXT, "mmap64");
+    real_munmap = dlsym(RTLD_NEXT, "munmap");
+    real_fileno = dlsym(RTLD_NEXT, "fileno");
+    real_dup = dlsym(RTLD_NEXT, "dup");
+    real_dup2 = dlsym(RTLD_NEXT, "dup2");
+    real_dup3 = dlsym(RTLD_NEXT, "dup3");
+    real_fcntl = dlsym(RTLD_NEXT, "fcntl");
+    real_fcntl64 = dlsym(RTLD_NEXT, "fcntl64");
+    real_stat = dlsym(RTLD_NEXT, "stat");
+    real_stat64 = dlsym(RTLD_NEXT, "stat64");
+    real_lstat = dlsym(RTLD_NEXT, "lstat");
+    real_lstat64 = dlsym(RTLD_NEXT, "lstat64");
+    real_fstatat = dlsym(RTLD_NEXT, "fstatat");
+    real_statx = dlsym(RTLD_NEXT, "statx");
+    real_access = dlsym(RTLD_NEXT, "access");
+    real_faccessat = dlsym(RTLD_NEXT, "faccessat");
+    real_splice = dlsym(RTLD_NEXT, "splice");
+    real_sendfile = dlsym(RTLD_NEXT, "sendfile");
+    real_sendfile64 = dlsym(RTLD_NEXT, "sendfile64");
+    real_copy_file_range = dlsym(RTLD_NEXT, "copy_file_range");
+    pthread_atfork(atfork_prepare, atfork_parent, atfork_child);
+}
 static void init_hooks(void) {
-    HOOK(open) HOOK(open64) HOOK(openat) HOOK(openat64) HOOK(fopen) HOOK(fopen64)
-    HOOK(read) HOOK(readv) HOOK(preadv) HOOK(preadv64) HOOK(pread64)
-    HOOK(write) HOOK(pwrite) HOOK(pwrite64) HOOK(ftruncate) HOOK(ftruncate64)
-    HOOK(fdopen) HOOK(close) HOOK(mmap) HOOK(mmap64) HOOK(munmap)
-    HOOK(fileno)
-    HOOK(dup) HOOK(dup2) HOOK(dup3) HOOK(fcntl) HOOK(fcntl64)
-    HOOK(stat) HOOK(stat64) HOOK(lstat) HOOK(lstat64) HOOK(fstatat) HOOK(statx)
-    HOOK(access) HOOK(faccessat)
-    HOOK(splice) HOOK(sendfile) HOOK(sendfile64) HOOK(copy_file_range)
-    pthread_once(&g_atfork_once, register_atfork);
+    pthread_once(&g_hooks_once, init_hooks_once);
 }
 
 static uint64_t lazy_min(void) {
@@ -1300,14 +1333,15 @@ int fcntl64(int fd, int cmd, ...) {
 }
 
 // ------------------------------------------------------------------ hooks mmap
-static void install_fault_handler(void) {
-    if (g_segv_installed) return;
+static void install_fault_handler_once(void) {
     struct sigaction sa; memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = lazy_segv; sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;
     sigemptyset(&sa.sa_mask);
     sigaction(SIGSEGV, &sa, &g_old_segv);
     sigaction(SIGBUS, &sa, &g_old_bus);
-    g_segv_installed = 1;
+}
+static void install_fault_handler(void) {
+    pthread_once(&g_segv_once, install_fault_handler_once);
 }
 static void register_region(void *p, size_t len, uint64_t voff, entry_t *e) {
     region_t *r = malloc(sizeof *r);
