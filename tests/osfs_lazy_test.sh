@@ -28,8 +28,16 @@ chk(){ if [ "$1" = "$2" ]; then PASS=$((PASS+1)); echo "  ✅ $3"; else FAIL=$((
 if [ "${BIG:-0}" = 1 ]; then G_MIB=100; Z_MIB=4080; V_MIB=4400; else G_MIB=24; Z_MIB=104; V_MIB=64; fi
 
 echo "== build =="
-gcc -O2 -mavx2 -mbmi2 -mfma -fopenmp -shared -fPIC osfs/libxenofs.c -o "$XP" -ldl -lm || { echo "❌ build libxenofs.so"; exit 1; }
-gcc -O2 -mavx2 -mbmi2 -mfma tests/xenofs_genpack.c -o "$GP" -lm || { echo "❌ build genpack"; exit 1; }
+ARCH="$(uname -m)"
+if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then
+    ARCH_FLAGS="-O3 -mcpu=native"
+    PTE_SIMD=""
+else
+    ARCH_FLAGS="-O2 -mavx2 -mbmi2 -mfma"
+    PTE_SIMD="-mavx2 -mfma"
+fi
+gcc $ARCH_FLAGS -fopenmp -shared -fPIC osfs/libxenofs.c -o "$XP" -ldl -lm || { echo "❌ build libxenofs.so"; exit 1; }
+gcc $ARCH_FLAGS tests/xenofs_genpack.c -o "$GP" -lm || { echo "❌ build genpack"; exit 1; }
 
 echo "== génération (sans matérialiser l'original) =="
 "$GP" xn2g-mix "$TD/m.bin.xeno" "$TD/m.man" "$G_MIB" "$Z_MIB" >/dev/null || { echo "❌ genpack xn2g"; exit 1; }
@@ -157,7 +165,7 @@ chk ok "${2:-}" "mmap : $V_MIB Mio complets bit-exact"
 chk "$VT" "$(LD_PRELOAD=$XP sha256sum "$TD/v.gguf" | cut -d' ' -f1)" "XNF2 sha256sum (read lazy)"
 
 echo "== XNF2 shift=1 (BF16 désaligné, frontières d'unités hors pages) : mmap + évictions =="
-gcc -O2 -mavx2 -mbmi2 -mfma -fopenmp osfs/xenofs_pack.c -o "$TD/xenofs_pack" -lm || { echo "❌ build xenofs_pack"; exit 1; }
+gcc $ARCH_FLAGS -fopenmp osfs/xenofs_pack.c -o "$TD/xenofs_pack" -lm || { echo "❌ build xenofs_pack"; exit 1; }
 python3 - "$TD/odd.bin" <<'EOF'
 import random, array, sys
 random.seed(7); n = 3 * 1024 * 1024 + 777                  # ~6 Mio de BF16 gaussien sigma=0.02
@@ -234,7 +242,7 @@ try: os.open('$TD/absent.bin', os.O_RDONLY); print('ouvert')
 except OSError as e: print('ENOENT' if e.errno == errno.ENOENT else e.strerror)")" "fichier absent : errno ENOENT préservé"
 
 echo "== XENO-PTE (M1) : adaptateurs mmap zéro-copie =="
-if gcc -O2 -Wall -Wextra -Werror -mavx2 -mfma -I osfs tests/test_xeno_pte_adapter.c -o "$TD/test_xeno_pte" 2>"$TD/pte.err" && "$TD/test_xeno_pte" >"$TD/pte.out" 2>&1; then
+if gcc -O2 -Wall -Wextra -Werror $PTE_SIMD -I osfs tests/test_xeno_pte_adapter.c -o "$TD/test_xeno_pte" 2>"$TD/pte.err" && "$TD/test_xeno_pte" >"$TD/pte.out" 2>&1; then
     cat "$TD/pte.out"
     chk ok ok "XENO-PTE : 0-bit diff + Private_Dirty=0 kB + CRC32C guards"
 else

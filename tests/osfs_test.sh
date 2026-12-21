@@ -17,8 +17,14 @@ gha(){ [ -n "${GITHUB_ACTIONS:-}" ] && printf '::error title=%s::%s\n' "$(basena
 chk(){ if [ "$1" = "$2" ]; then PASS=$((PASS+1)); echo "  ✅ $3"; else FAIL=$((FAIL+1)); echo "  ❌ $3 (attendu=$1 obtenu=$2)"; gha "$3 (attendu=$1 obtenu=$2)"; fi }
 
 echo "== build =="
-gcc -O2 -mavx2 -mbmi2 -mfma -fopenmp -shared -fPIC osfs/libxenofs.c -o "$XP" -ldl -lm 2>"$TD/cc.err" || { echo "❌ build libxenofs.so"; cat "$TD/cc.err"; gha "build libxenofs.so: $(grep -m3 error "$TD/cc.err")"; exit 1; }
-gcc -O2 -mavx2 -mbmi2 -mfma -fopenmp osfs/xenofs_pack.c -o "$PK" -lm 2>"$TD/cc.err" || { echo "❌ build xenofs_pack"; cat "$TD/cc.err"; gha "build xenofs_pack: $(grep -m3 error "$TD/cc.err")"; exit 1; }
+ARCH="$(uname -m)"
+if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then
+    ARCH_FLAGS="-O3 -mcpu=native"
+else
+    ARCH_FLAGS="-O2 -mavx2 -mbmi2 -mfma"
+fi
+gcc $ARCH_FLAGS -fopenmp -shared -fPIC osfs/libxenofs.c -o "$XP" -ldl -lm 2>"$TD/cc.err" || { echo "❌ build libxenofs.so"; cat "$TD/cc.err"; gha "build libxenofs.so: $(grep -m3 error "$TD/cc.err")"; exit 1; }
+gcc $ARCH_FLAGS -fopenmp osfs/xenofs_pack.c -o "$PK" -lm 2>"$TD/cc.err" || { echo "❌ build xenofs_pack"; cat "$TD/cc.err"; gha "build xenofs_pack: $(grep -m3 error "$TD/cc.err")"; exit 1; }
 cat > "$TD/probe.c" <<'EOF'
 #include <stdio.h>
 #include <fcntl.h>
@@ -107,7 +113,7 @@ chk "$HR" "$(LD_PRELOAD=$XP sha256sum "$TD/rnd.bin"|cut -d' ' -f1)" "XN2G random
 chk "2097152" "$(LD_PRELOAD=$XP stat -c %s "$TD/rnd.bin")" "XN2G statx"
 
 echo "== XN27 monolithique =="
-gcc -O2 -mavx2 -mbmi2 -mfma -Icore tests/xn27_pack.c -o "$TD/xeno" -lm
+gcc $ARCH_FLAGS -Icore tests/xn27_pack.c -o "$TD/xeno" -lm
 HL=$(sha256sum README.md|cut -d' ' -f1)
 "$TD/xeno" c "$TD/doc.md" "$TD/doc.md.xeno" >/dev/null && rm "$TD/doc.md"
 chk "$HL" "$(LD_PRELOAD=$XP sha256sum "$TD/doc.md"|cut -d' ' -f1)" "XN27 mono sha256 après rm"

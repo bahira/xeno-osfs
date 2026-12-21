@@ -12,8 +12,14 @@ PK="$ROOT/osfs/xenofs_pack"
 HOST="$TD/xl_xenos_host"
 
 echo "== build XENO-OS + XL host =="
-gcc -O2 -mavx2 -mbmi2 -mfma -fopenmp -shared -fPIC osfs/libxenofs.c -o "$XP" -ldl -lm
-gcc -O2 -mavx2 -mbmi2 -mfma -fopenmp osfs/xenofs_pack.c -o "$PK" -lm
+ARCH="$(uname -m)"
+if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then
+    ARCH_FLAGS="-O3 -mcpu=native"
+else
+    ARCH_FLAGS="-O2 -mavx2 -mbmi2 -mfma"
+fi
+gcc $ARCH_FLAGS -fopenmp -shared -fPIC osfs/libxenofs.c -o "$XP" -ldl -lm
+gcc $ARCH_FLAGS -fopenmp osfs/xenofs_pack.c -o "$PK" -lm
 gcc -O2 -Wall -Wextra -I osfs/xl_bridge osfs/xl_bridge/xl_xenos_host.c osfs/xl_bridge/xl_bf16_kernel.c -o "$HOST" -lm
 
 echo "== generate 8 MiB Gaussian BF16 tensor (16 XL tiles) =="

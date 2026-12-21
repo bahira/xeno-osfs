@@ -62,8 +62,8 @@ static uint32_t crc32c(uint32_t crc, const void *buf, size_t n) {
     return crc32c_hw_ok() ? crc32c_hw(crc, buf, n) : crc32c_sw(crc, buf, n);
 }
 #else
-static int crc32c_hw_ok(void) { return 0; }
-static uint32_t crc32c(uint32_t crc, const void *buf, size_t n) {
+static inline int crc32c_hw_ok(void) { return 0; }
+static inline uint32_t crc32c(uint32_t crc, const void *buf, size_t n) {
     return crc32c_sw(crc, buf, n);
 }
 #endif
