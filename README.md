@@ -6,11 +6,11 @@
 
 [![XENO-OS CI](https://github.com/bahira/xeno-osfs/actions/workflows/ci.yml/badge.svg)](https://github.com/bahira/xeno-osfs/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20LD__PRELOAD%20%7C%20Windows%20IAT-58a6ff)](#architecture)
-[![VFS Suites](https://img.shields.io/badge/Verified-17%2F17%20v2%20%2B%2025%2F25%20Lazy%20%2B%20XL%20%2B%20XVM-3fb950)](#verified-results)
+[![VFS Suites](https://img.shields.io/badge/Verified-17%2F17%20v2%20%2B%2028%2F28%20Lazy%20%2B%20XL%20%2B%20XVM-3fb950)](#verified-results)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Ko-fi](https://img.shields.io/badge/Support-Ko--fi-ff5e5b?logo=ko-fi&logoColor=white)](https://ko-fi.com/bahira)
 
-**[XENO Core (`bahira/xeno`)](https://github.com/bahira/xeno)** · **[Interactive Hub](https://bahira.github.io/xeno/)** · **[XL Compiler (`bahira/xeno-lang`)](https://github.com/bahira/xeno-lang)** · **[XVM VM (`osfs/vm/`)](osfs/vm/README.md)** · **[XVM Taxonomy (`docs/XVM_TAXONOMY.md`)](docs/XVM_TAXONOMY.md)** · **[CI Outputs (`docs/CI.md`)](docs/CI.md)** · **[Honest Limits](#honest-limits)**
+**[XENO Core (`bahira/xeno`)](https://github.com/bahira/xeno)** · **[GitHub Pages (`xeno-osfs`)](https://bahira.github.io/xeno-osfs/)** · **[XENO Hub](https://bahira.github.io/xeno/)** · **[XL Compiler (`bahira/xeno-lang`)](https://github.com/bahira/xeno-lang)** · **[XVM VM (`osfs/vm/`)](osfs/vm/README.md)** · **[XVM Taxonomy (`docs/XVM_TAXONOMY.md`)](docs/XVM_TAXONOMY.md)** · **[CI Outputs (`docs/CI.md`)](docs/CI.md)** · **[Honest Limits](#honest-limits)**
 
 <br/>
 
@@ -64,6 +64,15 @@ bash tests/osfs_xl_test.sh   # compares raw vs eager vs lazy stdio vs PROT_NONE/
 
 ## Architecture
 
+```mermaid
+flowchart LR
+  App["Dynamic App<br/>(glibc / Win32 / llama.cpp)"] --> Hook["libxenofs.so (LD_PRELOAD)<br/>or xenofs.dll (IAT)"]
+  Hook --> Core["xeno_core.h + asm v7<br/>(4.7 GB/s AVX2)"]
+  Hook --> PTE["XENO-PTE (M1)<br/>XPTE 9.6x-15.7x zero-copy"]
+  Hook --> Heal["XENO-LAZARUS (M2)<br/>CRC32C MITM (XENO_OS_HEAL=1)"]
+  Hook --> Disk[("Compressed .xeno<br/>XNF2 / XN2G / XN27")]
+```
+
 | Component | Role |
 | :--- | :--- |
 | [`osfs/libxenofs.c`](osfs/libxenofs.c) | Linux `LD_PRELOAD` VFS (`XNFS`, `XNF2`, `XN2G`, `XN27`): bounded FIFO/LFU/aging-LFU memfd eviction (`FALLOC_FL_PUNCH_HOLE`), `PROT_NONE`/`SIGSEGV` fault decode, `O_RDONLY`/`O_CLOEXEC`/`MFD_CLOEXEC`, `pthread_atfork` isolation, `v7_blk_safe()` + `sigsetjmp` corruption guards (`EIO`/`SIGBUS`) |
@@ -78,10 +87,18 @@ bash tests/osfs_xl_test.sh   # compares raw vs eager vs lazy stdio vs PROT_NONE/
 
 ## Verified Results
 
+### Clean-Room Hardening (`M1` `XENO-PTE` & `M2` `XENO-LAZARUS`, PR #1 `6eb5b9d`)
+
+| Feature | Implementation | Measured Result | Verification |
+| :--- | :--- | :--- | :--- |
+| **`M1` `XENO-PTE`** | [`osfs/xeno_pte_adapter.h`](osfs/xeno_pte_adapter.h) | **`313.6–402.3 µs`** vs `3 174–6 308 µs` `memcpy` (**`9.6×–15.7×`**) | `Private_Dirty=0 kB`, 4K/16K page-size aware, 5 CRC32C rejections |
+| **`M2` `XENO-LAZARUS`** | [`core/crc32c.h`](core/crc32c.h), [`core/xeno_crc32c_heal.h`](core/xeno_crc32c_heal.h) | **`7.05–8.11 ms`** (16 MiB), MITM 256⁴ **`2.98–3.40 ms`** | E2E `XENO_OS_HEAL=1` restores exact SHA-256 (`28/28` PASS) |
+| **Upstream Parity** | 11/11 shared files with `bahira/xeno` | **MD5 identical (`11/11`)** | Incl. `libxenofs.c`, `xenofs_pack.c`, `asm v7`, Win32 & `uffd` |
+
 | Suite / Benchmark | Measured Output | Environment |
 | :--- | :--- | :--- |
 | **`tests/osfs_test.sh` (v2 + lazy forced)** | **`17 / 17 ✅` (`0` fails)**: GGUF BF16, raw BF16, `XN2G`, `XN27`, `statx`, `mmap`, `openat(dirfd)`, odd-aligned `XNF2`, 4 concurrent readers | Local Xeon 2.0 GHz + Ubuntu CI |
-| **`tests/osfs_lazy_test.sh` (v3)** | **`25 / 25 ✅` (`0` fails)**: `128 MiB` `XN2G` (`22.98 MB`) + `64 MiB` `XNF2` (`97.58 MB`, **145.4% expansion** on synthetic `xenofs_genpack` exponents) capped at **`8 MiB`** peak memfd, `PROT_NONE`+`SIGSEGV` `shift=1`, `fopencookie`, `splice`/`sendfile`/`copy_file_range`, corruption → **`EIO`** / **`SIGBUS`** | Local Xeon 2.0 GHz + Ubuntu CI |
+| **`tests/osfs_lazy_test.sh` (v3)** | **`28 / 28 ✅` (`0` fails)**: `128 MiB` `XN2G` (`22.98 MB`) + `64 MiB` `XNF2` (`97.58 MB`, **145.4% expansion** on synthetic `xenofs_genpack` exponents) capped at **`8 MiB`** peak memfd, `PROT_NONE`+`SIGSEGV` `shift=1`, `fopencookie`, `splice`/`sendfile`/`copy_file_range`, corruption → **`EIO`** / **`SIGBUS`** | Local Xeon 2.0 GHz + Ubuntu CI |
 | **`BIG=1` > RAM VFS** | **`4.4 GiB`** virtual `XNF2` scanned via `mmap` bit-exactly on **`3.5 GiB`** RAM host (`8 MiB` memfd cap); **`338 MB/s`** dense / **`1.7 GB/s`** sparse single-thread | WSL Sandbox |
 | **`64 MiB XNF2` (`sigma=0.02`, `75.13%`, win `8 MiB`)** | Raw: `4765 MB/s` `read1m`, `6628 MB/s` `mmap_seq`, `1.33 µs/op` `mmap_rand4k` · Lazy baseline: `758 MB/s` `read1m`, `550 MB/s` `mmap_seq`, `66.3 µs/op` `mmap_rand4k` (`VmHWM 16–41 MiB`) · `RA_UNITS=4`: **`980 MB/s`** `read1m` · `THP=1`: **`50.6 µs/op`** `mmap_rand4k` · `NT=1`: slower (`436 MB/s`) | Local Xeon 2.0 GHz |
 | **`tests/osfs_xl_test.sh` (`XL` in `XENO-OS`)** | `8 MiB` Gaussian BF16 (`16` tiles, `6.30 MB` `XNF2` = `75.13%`): `checksum=207.618113`, `out_hash=d60edc306db440b5` — **exact match** across raw, eager, lazy stdio, and lazy `mmap` | Local + WSL + Windows `MinGW` |
@@ -113,6 +130,21 @@ Full verbatim GitHub Actions outputs (Linux & Windows runners) are snapshotted i
 - **`fileno()` on lazy stdio:** `fileno()` is interposed and returns the underlying `O_RDONLY` `memfd`, so consumers that call `posix_fadvise(fileno(f))` then `mmap(fileno(f))` work (`llama.cpp` does this). stdio reads still go through `fopencookie`.
 - **Writable `mmap` (`PROT_WRITE`):** Forces eager materialization on Linux (`MAP_PRIVATE` only; `MAP_SHARED | PROT_WRITE` fails `EACCES` on `O_RDONLY` fd).
 - **Terminology:** `XVM` has 4 distinct meanings across `bahira` repos — see [`docs/XVM_TAXONOMY.md`](docs/XVM_TAXONOMY.md).
+
+---
+
+## XENO Ecosystem
+
+| Repository | Role | Live GitHub Pages |
+| :--- | :--- | :--- |
+| **[`bahira/bahira.github.io`](https://github.com/bahira/bahira.github.io)** | Ecosystem Observatory Hub & Top 10 `M1`–`M10` Portal | **[bahira.github.io](https://bahira.github.io/)** |
+| **[`bahira/xeno`](https://github.com/bahira/xeno)** | Lossless `BF16` codec, `XPv4-ADAPTIVE`, `XENO-PTE`, `XENO-LAZARUS`, CUDA `sm_75+`, Lean 4 | **[bahira.github.io/xeno](https://bahira.github.io/xeno/)** |
+| **[`bahira/xeno-lang`](https://github.com/bahira/xeno-lang)** | `XL` v1.4.2 AI-native language → C99 / AVX-512 `vpternlogd` / CUDA `lop3` / WGSL | **[bahira.github.io/xeno-lang](https://bahira.github.io/xeno-lang/)** |
+| **[`bahira/xeno-osfs`](https://github.com/bahira/xeno-osfs)** | Transparent compressed VFS (`LD_PRELOAD` / Win32 IAT), `XENO-PTE`, `XENO-LAZARUS`, `XVM` | **[bahira.github.io/xeno-osfs](https://bahira.github.io/xeno-osfs/)** |
+| **[`bahira/SpearVM`](https://github.com/bahira/SpearVM)** | CPU SIMD math, `SPUR-64` & `SPUR-TERNLOG` W^X JIT, `SPUR-KAN`, `XPv4` | **[bahira.github.io/SpearVM](https://bahira.github.io/SpearVM/)** |
+| **[`bahira/xeno-browser`](https://github.com/bahira/xeno-browser)** | Auto-hybrid browser, `PDF-SHIELD`, `GSUB-SHIELD`, `XMVP`, `H264-BIPRED-CNN` | **[bahira.github.io/xeno-browser](https://bahira.github.io/xeno-browser/)** |
+| **[`bahira/kernel-forge`](https://github.com/bahira/kernel-forge)** | Certified minimax kernels (Bernstein + exact rational) & `KILO-PDF` `/FunctionType 4` | **[bahira.github.io/kernel-forge](https://bahira.github.io/kernel-forge/)** |
+| **[`bahira/xeno-kernel`](https://github.com/bahira/xeno-kernel)** | Bare-metal UEFI x86-64 microkernel decoding `XENO` containers (`xeno_core.h`) | **[bahira.github.io/xeno-kernel](https://bahira.github.io/xeno-kernel/)** |
 
 ---
 
