@@ -19,7 +19,9 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#if defined(__AVX2__) && (defined(__x86_64__) || defined(_M_X64))
 #include <immintrin.h>
+#endif
 #include "../core/xeno_core.h"
 
 #define V7_BLK 16384
@@ -54,8 +56,12 @@ static double lut_cov2(const uint8_t *w, uint64_t nb, uint64_t shift, uint8_t lu
 }
 
 static uint64_t pack_v7(const uint8_t *w, uint64_t nb, uint64_t shift, uint8_t *out_blocks, uint64_t *offs, uint8_t lut[16]) {
-    __m256i vl[15];
+    xeno_v7_lut_vec_t vl[15];
+#if defined(__AVX2__) && (defined(__x86_64__) || defined(_M_X64))
     for (int k = 0; k < 15; k++) vl[k] = _mm256_set1_epi8((char)lut[k]);
+#else
+    for (int k = 0; k < 15; k++) vl[k] = lut[k];
+#endif
     uint64_t nw = (nb - shift) / 2, nblk = (nw + V7_BLK - 1) / V7_BLK, cur = 0;
     uint16_t *blk = malloc(V7_BLK * 2);
     if (!blk) { fprintf(stderr, "out of memory\n"); exit(1); }

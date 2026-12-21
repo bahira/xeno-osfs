@@ -15,7 +15,9 @@
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
+#if defined(__AVX2__) && (defined(__x86_64__) || defined(_M_X64))
 #include <immintrin.h>
+#endif
 #include "../core/xeno_core.h"
 #include "sha256mini.h"
 
@@ -140,11 +142,17 @@ int main(int argc, char **argv) {
         uint16_t *w = malloc(16384*2);
         uint16_t *wlut = malloc((size_t)16384*32*2); // 1 Mo pour calibrer la LUT
         uint8_t *blk = malloc(sizeof(XenoV7Hdr) + 16384/2 + 16384 + 3*16384);
-        uint32_t cnt[256] = {0}; uint8_t lut[16]; __m256i vl[15];
+        uint32_t cnt[256] = {0}; uint8_t lut[16]; xeno_v7_lut_vec_t vl[15];
         // LUT calibrée sur 1 Mo de flux
         gen_words(wlut, 16384*32);
         for (size_t i = 0; i < 16384*32; i++) cnt[(wlut[i]>>7)&0xFF]++;
-        for (int k = 0; k < 15; k++) { int b = 0; for (int s2 = 1; s2 < 256; s2++) if (cnt[s2] > cnt[b]) b = s2; lut[k] = (uint8_t)b; vl[k] = _mm256_set1_epi8((char)b); cnt[b] = 0; }
+        for (int k = 0; k < 15; k++) { int b = 0; for (int s2 = 1; s2 < 256; s2++) if (cnt[s2] > cnt[b]) b = s2; lut[k] = (uint8_t)b;
+#if defined(__AVX2__) && (defined(__x86_64__) || defined(_M_X64))
+            vl[k] = _mm256_set1_epi8((char)b);
+#else
+            vl[k] = (uint8_t)b;
+#endif
+            cnt[b] = 0; }
         st = 0xC0FFEE; // reset pour determinisme du flux final
         for (uint64_t b = 0; b < nblk; b++) {
             offs[b] = cur;

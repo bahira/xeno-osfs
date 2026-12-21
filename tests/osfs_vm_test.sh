@@ -16,10 +16,18 @@ XP="$ROOT/osfs/libxenofs.so"
 PK="$ROOT/osfs/xenofs_pack"
 XVM="$TD/xvm"
 
-echo "== build libxenofs + xenofs_pack + XVM (O3 AVX2+FMA) =="
-gcc -O2 -mavx2 -mbmi2 -mfma -fopenmp -shared -fPIC osfs/libxenofs.c -o "$XP" -ldl -lm
-gcc -O2 -mavx2 -mbmi2 -mfma -fopenmp osfs/xenofs_pack.c -o "$PK" -lm
-gcc -std=c99 -O3 -mavx2 -mfma -ffast-math -Wall -Wextra -Werror \
+echo "== build libxenofs + xenofs_pack + XVM =="
+ARCH="$(uname -m)"
+if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then
+    ARCH_FLAGS="-O3 -mcpu=native"
+    XVM_FLAGS="-O3 -mcpu=native -ffast-math"
+else
+    ARCH_FLAGS="-O2 -mavx2 -mbmi2 -mfma"
+    XVM_FLAGS="-O3 -mavx2 -mfma -ffast-math"
+fi
+gcc $ARCH_FLAGS -fopenmp -shared -fPIC osfs/libxenofs.c -o "$XP" -ldl -lm
+gcc $ARCH_FLAGS -fopenmp osfs/xenofs_pack.c -o "$PK" -lm
+gcc -std=c99 $XVM_FLAGS -Wall -Wextra -Werror \
     -I osfs/xl_bridge -I osfs/vm \
     osfs/vm/xvm_kernels.c osfs/vm/xvm.c osfs/vm/xvm_cli.c -o "$XVM" -lm
 

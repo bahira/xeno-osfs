@@ -59,7 +59,9 @@ extern void __chk_fail(void) __attribute__((noreturn));
 #define MFD_CLOEXEC 0x0001U
 #endif
 #endif
+#if defined(__AVX2__) && (defined(__x86_64__) || defined(_M_X64))
 #include <immintrin.h>
+#endif
 #include <omp.h>
 #include "../core/xeno_core.h"
 #include "../core/crc32c.h"
@@ -166,9 +168,38 @@ static size_t decompress_wk(const uint8_t *in, size_t clen, uint8_t *out, size_t
 }
 #define WK_SIZE(on) ((on)*6 + 65536 + (4096*16*2 + 4096*2) + 2*((size_t)(on)+16) + ((size_t)(on)*4 + 8) + 65536*4)
 
+#define XENO_MAGIC_XNT1 "XNT1"
+#define XNT_ST_ALIGN    8u
+
+typedef struct {
+    uint64_t vstart, vend;   // virtual byte range in synthesized .safetensors
+    uint64_t unit_base;      // starting unit index in entry_t
+    uint64_t n_units;        // number of units in this segment
+    int      kind;           // 0 = st_hdr, 1 = bf16, 2 = raw
+    uint64_t n_elems;        // element count (for bf16 tail handling)
+    uint64_t xnt_off;        // payload offset relative to xnt_body_off
+    uint64_t payload_len;    // compressed payload bytes (bf16) or raw bytes (raw)
+    uint64_t off_len;        // u64 offset table bytes (bf16)
+    uint64_t stored_len;     // total bytes in container
+} xnt_seg_t;
+
+typedef struct {
+    char     name[512];
+    char     dtype[32];
+    uint64_t shape[16];
+    int      rank;
+    uint64_t raw_len;
+    uint64_t n_elems;
+    uint64_t payload_len;
+    uint64_t off_len;
+    uint64_t offset;
+    uint64_t stored_len;
+    int      is_bf16;
+} xnt_raw_entry_t;
+
 // ------------------------------------------------------------------ entrées fd
 typedef struct entry {
-    int kind;                    // 0=XNFS1 1=XNF2 2=XN2G 3=XN27
+    int kind;                    // 0=XNFS1 1=XNF2 2=XN2G 3=XN27 4=XNT1
     int lazy;
     int no_punch;                // désactive l'éviction/punch après fork avec mmap actif
     int rdonly;                  // ouvert en lecture seule (fallback logiciel si /proc absent)
@@ -177,8 +208,8 @@ typedef struct entry {
     int memfd;      // fd renvoyé à l'app (pdebug: slot g_tab)
     int own_fd;     // dup interne du memfd : cible pw/punch, survit aux dup2+close des apps
     uint64_t orig;
-    uint64_t n_units;            // blocs (XNF2) ou chunks (XN2G)
-    uint32_t unit_bytes;         // 32768 (XNF2) ou chunk (XN2G)
+    uint64_t n_units;            // blocs (XNF2/XNT1) ou chunks (XN2G)
+    uint32_t unit_bytes;         // 32768 (XNF2/XNT1) ou chunk (XN2G)
     uint8_t shift;               // XNF2
     uint8_t *pwritten;           // bitmap : unité résidente dans le memfd
     uint32_t *ring;              // file FIFO des unités résidentes (lazy) -> éviction bornée
@@ -191,6 +222,12 @@ typedef struct entry {
     void    *ntmap;              // mapping partagé du memfd pour stores non-temporaux (XENO_OS_NT)
     int has_last;
     uint8_t *cc_buf; int64_t cc_unit; // cache dernière unité décodée
+    // XNT1 (.safetensors.xnt -> virtual .safetensors)
+    xnt_seg_t *xnt_segs;
+    size_t     xnt_n_segs;
+    uint8_t   *xnt_st_hdr;
+    uint64_t   xnt_st_hdr_len;
+    uint64_t   xnt_body_off;
 } entry_t;
 
 typedef struct region {
@@ -320,19 +357,7 @@ static int lazy_wanted(void) {
 
 // ------------------------------------------------------------------ helpers
 static inline void v7_dec_blk(const uint8_t *restrict in, uint16_t *restrict wo) {
-    const XenoV7Hdr *h=(const XenoV7Hdr*)in; const uint8_t *nib=in+sizeof(XenoV7Hdr), *sm=nib+(XENO_V7_BLK/2);
-    __m256i lut=_mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)h->lut16));
-    const __m128i m0f=_mm_set1_epi8(0x0F); const __m256i m80=_mm256_set1_epi16(0x0080), m7f=_mm256_set1_epi16(0x007F);
-    for(uint32_t i=0;i<XENO_V7_BLK;i+=32){
-        __m128i nb=_mm_loadu_si128((const __m128i*)(nib+(i>>1)));
-        __m256i e32=_mm256_shuffle_epi8(lut,_mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(nb,4),m0f),_mm_and_si128(nb,m0f)));
-        __m256i s32=_mm256_loadu_si256((const __m256i*)(sm+i));
-        __m256i el=_mm256_cvtepu8_epi16(_mm256_castsi256_si128(e32)), eh=_mm256_cvtepu8_epi16(_mm256_extracti128_si256(e32,1));
-        __m256i sl=_mm256_cvtepu8_epi16(_mm256_castsi256_si128(s32)), sh=_mm256_cvtepu8_epi16(_mm256_extracti128_si256(s32,1));
-        _mm256_storeu_si256((__m256i*)(wo+i), _mm256_or_si256(_mm256_slli_epi16(_mm256_and_si256(sl,m80),8),_mm256_or_si256(_mm256_slli_epi16(el,7),_mm256_and_si256(sl,m7f))));
-        _mm256_storeu_si256((__m256i*)(wo+i+16), _mm256_or_si256(_mm256_slli_epi16(_mm256_and_si256(sh,m80),8),_mm256_or_si256(_mm256_slli_epi16(eh,7),_mm256_and_si256(sh,m7f))));
-    }
-    if(__builtin_expect(h->n_exc>0,0)){ const XenoV7Exc *exc=(const XenoV7Exc*)(in+h->exc_off); for(uint32_t k=0;k<h->n_exc;k++){ uint16_t id=exc[k].idx,s=sm[id]; wo[id]=(uint16_t)(((s&0x80)<<8)|((uint16_t)exc[k].exp_val<<7)|(s&0x7F)); } }
+    xeno_v7_dec_blk(in, wo);
 }
 
 static inline uint64_t offs_at(const uint8_t *xbuf, size_t base, uint64_t i) {
@@ -362,6 +387,7 @@ static int nt_write(entry_t *e, const uint8_t *buf, size_t n, uint64_t off) {
     if (!nt_on()) return pw(e->own_fd, buf, n, off) == (ssize_t)n ? 0 : -1;
     if (!nt_map_ensure(e)) return -1;
     uint8_t *dst = (uint8_t *)e->ntmap + off;
+#if defined(__AVX2__) && (defined(__x86_64__) || defined(_M_X64))
     size_t i = 0;
     if (((uintptr_t)dst & 31u) == 0u) {
         for (; i + 32u <= n; i += 32u) {
@@ -371,6 +397,10 @@ static int nt_write(entry_t *e, const uint8_t *buf, size_t n, uint64_t off) {
     }
     for (; i < n; i++) dst[i] = buf[i];   /* tail non-32B ou dst désaligné: cached */
     _mm_sfence();
+#else
+    memcpy(dst, buf, n);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+#endif
     return 0;
 }
 static inline void punch(int fd, uint64_t off, uint64_t len) {
@@ -381,9 +411,346 @@ static inline void unguard(uintptr_t a, size_t len) {
     syscall(__NR_mprotect, a, len, PROT_NONE);
 }
 
+// ------------------------------------------------------------- XNT1 (.safetensors.xnt)
+static int xnt_wanted(void) {
+    const char *s = getenv("XENO_OS_XNT");
+    if (s && s[0] == '0') return 0;
+    return 1;
+}
+static int path_is_safetensors(const char *p) {
+    if (!p) return 0;
+    size_t n = strlen(p);
+    return (n > 12 && !strcmp(p + n - 12, ".safetensors"));
+}
+static inline uint16_t xnt_u16_le(const uint8_t *p) { return (uint16_t)p[0] | ((uint16_t)p[1] << 8); }
+static inline uint32_t xnt_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static inline uint64_t xnt_u64_le(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
+
+static const char *xnt_st_dtype(const char *dt) {
+    if (!strcmp(dt, "bfloat16")) return "BF16";
+    if (!strcmp(dt, "float32"))  return "F32";
+    if (!strcmp(dt, "float16"))  return "F16";
+    if (!strcmp(dt, "float64"))  return "F64";
+    if (!strcmp(dt, "int8"))     return "I8";
+    if (!strcmp(dt, "uint8"))    return "U8";
+    if (!strcmp(dt, "int16"))    return "I16";
+    if (!strcmp(dt, "uint16"))   return "U16";
+    if (!strcmp(dt, "int32"))    return "I32";
+    if (!strcmp(dt, "uint32"))   return "U32";
+    if (!strcmp(dt, "int64"))    return "I64";
+    if (!strcmp(dt, "uint64"))   return "U64";
+    if (!strcmp(dt, "bool"))     return "BOOL";
+    return dt;
+}
+
+typedef struct { const char *p, *end; } xjson_t;
+static void xj_ws(xjson_t *j) {
+    while (j->p < j->end && (*j->p == ' ' || *j->p == '\t' || *j->p == '\r' || *j->p == '\n')) j->p++;
+}
+static int xj_str(xjson_t *j, char *out, size_t cap) {
+    xj_ws(j);
+    if (j->p >= j->end || *j->p != '"') return -1;
+    j->p++;
+    size_t k = 0;
+    while (j->p < j->end && *j->p != '"') {
+        char c = *j->p++;
+        if (c == '\\') {
+            if (j->p >= j->end) return -1;
+            char e = *j->p++;
+            switch (e) {
+                case '"': c = '"'; break; case '\\': c = '\\'; break; case '/': c = '/'; break;
+                case 'b': c = '\b'; break; case 'f': c = '\f'; break; case 'n': c = '\n'; break;
+                case 'r': c = '\r'; break; case 't': c = '\t'; break; default: c = e; break;
+            }
+        }
+        if (out && k + 1 < cap) out[k++] = c;
+    }
+    if (j->p >= j->end || *j->p != '"') return -1;
+    j->p++;
+    if (out && cap > 0) out[k] = '\0';
+    return 0;
+}
+static int xj_u64(xjson_t *j, uint64_t *out) {
+    xj_ws(j);
+    if (j->p >= j->end || *j->p < '0' || *j->p > '9') return -1;
+    uint64_t v = 0;
+    while (j->p < j->end && *j->p >= '0' && *j->p <= '9') {
+        uint64_t d = (uint64_t)(*j->p++ - '0');
+        if (v > (UINT64_MAX - d) / 10u) return -1;
+        v = v * 10u + d;
+    }
+    *out = v;
+    return 0;
+}
+static int xj_skip(xjson_t *j) {
+    xj_ws(j);
+    if (j->p >= j->end) return -1;
+    char c = *j->p;
+    if (c == '"') return xj_str(j, NULL, 0);
+    if (c == '{' || c == '[') {
+        char close = (c == '{') ? '}' : ']';
+        j->p++; xj_ws(j);
+        if (j->p < j->end && *j->p == close) { j->p++; return 0; }
+        for (;;) {
+            if (c == '{') {
+                if (xj_str(j, NULL, 0) != 0) return -1;
+                xj_ws(j); if (j->p >= j->end || *j->p != ':') return -1; j->p++;
+            }
+            if (xj_skip(j) != 0) return -1;
+            xj_ws(j); if (j->p >= j->end) return -1;
+            if (*j->p == ',') { j->p++; continue; }
+            if (*j->p == close) { j->p++; return 0; }
+            return -1;
+        }
+    }
+    while (j->p < j->end && *j->p != ',' && *j->p != '}' && *j->p != ']' &&
+           *j->p != ' ' && *j->p != '\t' && *j->p != '\r' && *j->p != '\n') j->p++;
+    return 0;
+}
+static int xnt_parse_header(const uint8_t *hdr, size_t hlen, xnt_raw_entry_t **out_entries, size_t *out_n) {
+    xjson_t j = { (const char *)hdr, (const char *)hdr + hlen };
+    xj_ws(&j); if (j.p >= j.end || *j.p != '{') return -1; j.p++;
+    xnt_raw_entry_t *arr = NULL; size_t n = 0, cap = 0; int found_entries = 0;
+    xj_ws(&j);
+    while (j.p < j.end && *j.p != '}') {
+        char key[64];
+        if (xj_str(&j, key, sizeof key) != 0) goto xfail;
+        xj_ws(&j); if (j.p >= j.end || *j.p != ':') goto xfail; j.p++;
+        if (!strcmp(key, "entries")) {
+            found_entries = 1;
+            xj_ws(&j); if (j.p >= j.end || *j.p != '[') goto xfail; j.p++;
+            xj_ws(&j);
+            while (j.p < j.end && *j.p != ']') {
+                if (n == cap) {
+                    size_t nc = cap ? cap * 2 : 16;
+                    xnt_raw_entry_t *na = realloc(arr, nc * sizeof *arr);
+                    if (!na) goto xfail;
+                    arr = na; cap = nc;
+                }
+                xnt_raw_entry_t *en = &arr[n]; memset(en, 0, sizeof *en);
+                xj_ws(&j); if (j.p >= j.end || *j.p != '{') goto xfail; j.p++;
+                xj_ws(&j);
+                while (j.p < j.end && *j.p != '}') {
+                    char fk[64];
+                    if (xj_str(&j, fk, sizeof fk) != 0) goto xfail;
+                    xj_ws(&j); if (j.p >= j.end || *j.p != ':') goto xfail; j.p++;
+                    if (!strcmp(fk, "name")) { if (xj_str(&j, en->name, sizeof en->name) != 0) goto xfail; }
+                    else if (!strcmp(fk, "dtype")) { if (xj_str(&j, en->dtype, sizeof en->dtype) != 0) goto xfail; }
+                    else if (!strcmp(fk, "method")) { char m[32]; if (xj_str(&j, m, sizeof m) != 0) goto xfail; en->is_bf16 = !strcmp(m, "bf16"); }
+                    else if (!strcmp(fk, "shape")) {
+                        xj_ws(&j); if (j.p >= j.end || *j.p != '[') goto xfail; j.p++;
+                        xj_ws(&j);
+                        while (j.p < j.end && *j.p != ']') {
+                            uint64_t dim = 0; if (xj_u64(&j, &dim) != 0) goto xfail;
+                            if (en->rank < 16) en->shape[en->rank++] = dim;
+                            xj_ws(&j);
+                            if (j.p < j.end && *j.p == ',') { j.p++; continue; }
+                            if (j.p < j.end && *j.p == ']') break;
+                            goto xfail;
+                        }
+                        if (j.p >= j.end || *j.p != ']') goto xfail; j.p++;
+                    }
+                    else if (!strcmp(fk, "raw_len")) { if (xj_u64(&j, &en->raw_len) != 0) goto xfail; }
+                    else if (!strcmp(fk, "n")) { if (xj_u64(&j, &en->n_elems) != 0) goto xfail; }
+                    else if (!strcmp(fk, "payload_len")) { if (xj_u64(&j, &en->payload_len) != 0) goto xfail; }
+                    else if (!strcmp(fk, "off_len")) { if (xj_u64(&j, &en->off_len) != 0) goto xfail; }
+                    else if (!strcmp(fk, "offset")) { if (xj_u64(&j, &en->offset) != 0) goto xfail; }
+                    else if (!strcmp(fk, "stored_len")) { if (xj_u64(&j, &en->stored_len) != 0) goto xfail; }
+                    else { if (xj_skip(&j) != 0) goto xfail; }
+                    xj_ws(&j);
+                    if (j.p < j.end && *j.p == ',') { j.p++; continue; }
+                    if (j.p < j.end && *j.p == '}') break;
+                    goto xfail;
+                }
+                if (j.p >= j.end || *j.p != '}') goto xfail; j.p++;
+                n++; xj_ws(&j);
+                if (j.p < j.end && *j.p == ',') { j.p++; continue; }
+                if (j.p < j.end && *j.p == ']') break;
+                goto xfail;
+            }
+            if (j.p >= j.end || *j.p != ']') goto xfail; j.p++;
+        } else { if (xj_skip(&j) != 0) goto xfail; }
+        xj_ws(&j);
+        if (j.p < j.end && *j.p == ',') { j.p++; continue; }
+        if (j.p < j.end && *j.p == '}') break;
+        goto xfail;
+    }
+    if (!found_entries || n == 0) goto xfail;
+    *out_entries = arr; *out_n = n; return 0;
+xfail:
+    free(arr); return -1;
+}
+static int xnt_buf_append(char **buf, size_t *len, size_t *cap, const char *s, size_t n) {
+    if (*len + n + 1 > *cap) {
+        size_t nc = *cap ? *cap * 2 : 4096;
+        while (nc < *len + n + 1) nc *= 2;
+        char *nb = realloc(*buf, nc); if (!nb) return -1;
+        *buf = nb; *cap = nc;
+    }
+    memcpy(*buf + *len, s, n); *len += n; (*buf)[*len] = '\0'; return 0;
+}
+static int xnt_build_st_header(const xnt_raw_entry_t *ents, size_t n_ents,
+                               uint8_t **out_hdr, uint64_t *out_hdr_len, uint64_t *out_data_bytes) {
+    char *js = NULL; size_t len = 0, cap = 0;
+    const char *prefix = "{\"__metadata__\":{\"format\":\"pt\"}";
+    if (xnt_buf_append(&js, &len, &cap, prefix, strlen(prefix)) != 0) goto hfail;
+    uint64_t off = 0;
+    for (size_t i = 0; i < n_ents; i++) {
+        const xnt_raw_entry_t *e = &ents[i]; char tmp[1024];
+        int m = snprintf(tmp, sizeof tmp, ",\"%s\":{\"dtype\":\"%s\",\"shape\":[", e->name, xnt_st_dtype(e->dtype));
+        if (m < 0 || (size_t)m >= sizeof tmp || xnt_buf_append(&js, &len, &cap, tmp, (size_t)m) != 0) goto hfail;
+        for (int r = 0; r < e->rank; r++) {
+            m = snprintf(tmp, sizeof tmp, "%s%llu", r ? "," : "", (unsigned long long)e->shape[r]);
+            if (m < 0 || (size_t)m >= sizeof tmp || xnt_buf_append(&js, &len, &cap, tmp, (size_t)m) != 0) goto hfail;
+        }
+        uint64_t end = off + e->raw_len; if (end < off) goto hfail;
+        m = snprintf(tmp, sizeof tmp, "],\"data_offsets\":[%llu,%llu]}", (unsigned long long)off, (unsigned long long)end);
+        if (m < 0 || (size_t)m >= sizeof tmp || xnt_buf_append(&js, &len, &cap, tmp, (size_t)m) != 0) goto hfail;
+        off = end;
+    }
+    if (xnt_buf_append(&js, &len, &cap, "}", 1) != 0) goto hfail;
+    while ((len % XNT_ST_ALIGN) != 0) if (xnt_buf_append(&js, &len, &cap, " ", 1) != 0) goto hfail;
+    uint64_t jlen = (uint64_t)len;
+    uint8_t *full = malloc(8 + len); if (!full) goto hfail;
+    memcpy(full, &jlen, 8); memcpy(full + 8, js, len); free(js);
+    *out_hdr = full; *out_hdr_len = 8 + jlen; *out_data_bytes = off; return 0;
+hfail:
+    free(js); return -1;
+}
+static inline int xnt_rc_sym(const uint16_t cum[17], uint32_t v) {
+    if (v >= 4096u) v = 4095u;
+    int s = 0;
+    s += (v >= cum[8]) ? 8 : 0; s += (v >= cum[s + 4]) ? 4 : 0;
+    s += (v >= cum[s + 2]) ? 2 : 0; s += (v >= cum[s + 1]) ? 1 : 0;
+    return s;
+}
+static inline int xnt_apply_exc(const uint8_t *in, size_t in_len, uint32_t exc_off, uint32_t n_exc,
+                                const uint8_t *sm, uint16_t *wo) {
+    if (n_exc == 0) return 0;
+    if (exc_off > in_len || (uint64_t)n_exc * 3u > in_len - exc_off) return -1;
+    const uint8_t *ep = in + exc_off;
+    for (uint32_t k = 0; k < n_exc; k++, ep += 3) {
+        uint16_t id = xnt_u16_le(ep); if (id >= XENO_V7_BLK) return -1;
+        uint16_t ev = ep[2], s = sm[id];
+        wo[id] = (uint16_t)(((s & 0x80u) << 8) | (ev << 7) | (s & 0x7Fu));
+    }
+    return 0;
+}
+static int xnt_dec_blk_safe(const uint8_t *p, size_t blk_len, uint16_t *wo) {
+    if (blk_len < 8) return -1;
+    uint8_t mode = p[0]; const uint8_t *in = p + 8; size_t in_len = blk_len - 8;
+    if (mode == 3) {
+        if (in_len < 72) return -1;
+        const uint8_t *lut16 = in; uint16_t n_exc = xnt_u16_le(in + 16);
+        uint16_t cum[17], freqs[16]; uint32_t acc = 0; cum[0] = 0;
+        for (int s = 0; s < 16; s++) { freqs[s] = xnt_u16_le(in + 20 + 2 * s); acc += freqs[s]; if (acc > 4096u) return -1; cum[s + 1] = (uint16_t)acc; }
+        if (acc != 4096u) return -1;
+        uint32_t rc_lens[4]; uint64_t rc_total = 0;
+        for (int k = 0; k < 4; k++) { rc_lens[k] = xnt_u32_le(in + 52 + 4 * k); rc_total += rc_lens[k]; }
+        uint32_t exc_off = xnt_u32_le(in + 68);
+        if (rc_total > in_len - 72 || XENO_V7_BLK > in_len - 72 - rc_total) return -1;
+        const uint8_t *sm = in + 72 + rc_total; uint64_t s_off = 0;
+        for (int stream = 0; stream < 4; stream++) {
+            const uint8_t *buf = in + 72 + s_off; uint32_t len = rc_lens[stream]; s_off += len;
+            uint32_t low = 0u, range = 0xFFFFFFFFu, code = 0u, pos = 0u;
+            for (int i = 0; i < 4; i++) { uint8_t by = (pos < len) ? buf[pos++] : 0u; code = (code << 8) | by; }
+            uint32_t hi_off = (uint32_t)(stream & 1) * 16u, half_byte = (uint32_t)(stream >> 1);
+            for (uint32_t i = 0; i < (XENO_V7_BLK / 4u); i++) {
+                range >>= 12; if (range == 0u) return -1;
+                uint32_t v = (code - low) / range; int s = xnt_rc_sym(cum, v);
+                low += (uint32_t)cum[s] * range; range *= (uint32_t)freqs[s];
+                while ((low ^ (low + range)) < XENO_RC_TOP ||
+                       (range < XENO_RC_BOT && ((range = (uint32_t)(-(int32_t)low) & (XENO_RC_BOT - 1u)), 1))) {
+                    uint8_t by = (pos < len) ? buf[pos++] : 0u; code = (code << 8) | by; range <<= 8; low <<= 8;
+                }
+                uint32_t byte_pos = (i << 1) + half_byte;
+                uint32_t idx = ((byte_pos >> 4) << 5) + hi_off + (byte_pos & 15u);
+                uint16_t smv = sm[idx];
+                wo[idx] = (uint16_t)(((smv & 0x80u) << 8) | ((uint16_t)lut16[s] << 7) | (smv & 0x7Fu));
+            }
+        }
+        return xnt_apply_exc(in, in_len, exc_off, n_exc, sm, wo);
+    }
+    if (mode == 2) { if (in_len < V7_BLK_BYTES) return -1; memcpy(wo, in, V7_BLK_BYTES); return 0; }
+    if (mode == 0) {
+        if (in_len < 28 + XENO_V7_BLK / 2 + XENO_V7_BLK) return -1;
+        const uint8_t *lut16 = in; uint32_t n_exc = xnt_u32_le(in + 16), exc_off = xnt_u32_le(in + 20);
+        const uint8_t *nib = in + 28, *sm = nib + XENO_V7_BLK / 2;
+        for (uint32_t i = 0; i < XENO_V7_BLK; i += 32u) {
+            for (uint32_t q = 0; q < 16u; q++) {
+                uint8_t nb = nib[(i >> 1) + q]; uint16_t s0 = sm[i + q], s1 = sm[i + 16u + q];
+                wo[i + q]       = (uint16_t)(((s0 & 0x80u) << 8) | ((uint16_t)lut16[nb & 15u] << 7) | (s0 & 0x7Fu));
+                wo[i + 16u + q] = (uint16_t)(((s1 & 0x80u) << 8) | ((uint16_t)lut16[nb >> 4] << 7) | (s1 & 0x7Fu));
+            }
+        }
+        return xnt_apply_exc(in, in_len, exc_off, n_exc, sm, wo);
+    }
+    if (mode == 1) {
+        if (in_len < 60) return -1;
+        const uint8_t *lut16 = in; uint16_t n_exc = xnt_u16_le(in + 16);
+        uint16_t cum[17], freqs[16]; uint32_t acc = 0; cum[0] = 0;
+        for (int s = 0; s < 16; s++) { freqs[s] = xnt_u16_le(in + 20 + 2 * s); acc += freqs[s]; if (acc > 4096u) return -1; cum[s + 1] = (uint16_t)acc; }
+        if (acc != 4096u) return -1;
+        uint32_t rc_bytes = xnt_u32_le(in + 52), exc_off = xnt_u32_le(in + 56);
+        if (rc_bytes > in_len - 60 || XENO_V7_BLK > in_len - 60 - rc_bytes) return -1;
+        const uint8_t *buf = in + 60, *sm = buf + rc_bytes;
+        uint32_t low = 0u, range = 0xFFFFFFFFu, code = 0u, pos = 0u;
+        for (int i = 0; i < 4; i++) { uint8_t by = (pos < rc_bytes) ? buf[pos++] : 0u; code = (code << 8) | by; }
+        for (uint32_t i = 0; i < XENO_V7_BLK; i++) {
+            range >>= 12; if (range == 0u) return -1;
+            uint32_t v = (code - low) / range; int s = xnt_rc_sym(cum, v);
+            low += (uint32_t)cum[s] * range; range *= (uint32_t)freqs[s];
+            while ((low ^ (low + range)) < XENO_RC_TOP ||
+                   (range < XENO_RC_BOT && ((range = (uint32_t)(-(int32_t)low) & (XENO_RC_BOT - 1u)), 1))) {
+                uint8_t by = (pos < rc_bytes) ? buf[pos++] : 0u; code = (code << 8) | by; range <<= 8; low <<= 8;
+            }
+            uint32_t byte_pos = i >> 1;
+            uint32_t idx = ((byte_pos >> 4) << 5) + ((i & 1u) ? 16u : 0u) + (byte_pos & 15u);
+            uint16_t smv = sm[idx];
+            wo[idx] = (uint16_t)(((smv & 0x80u) << 8) | ((uint16_t)lut16[s] << 7) | (smv & 0x7Fu));
+        }
+        return xnt_apply_exc(in, in_len, exc_off, n_exc, sm, wo);
+    }
+    return -1;
+}
+static const xnt_seg_t *xnt_find_seg_by_unit(const entry_t *e, uint64_t u) {
+    size_t lo = 0, hi = e->xnt_n_segs;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        const xnt_seg_t *s = &e->xnt_segs[mid];
+        if (u < s->unit_base) hi = mid;
+        else if (u >= s->unit_base + s->n_units) lo = mid + 1;
+        else return s;
+    }
+    return NULL;
+}
+static const xnt_seg_t *xnt_find_seg_by_off(const entry_t *e, uint64_t off) {
+    size_t lo = 0, hi = e->xnt_n_segs;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        const xnt_seg_t *s = &e->xnt_segs[mid];
+        if (off < s->vstart) hi = mid;
+        else if (off >= s->vend) lo = mid + 1;
+        else return s;
+    }
+    return NULL;
+}
+
 // unité u : plage virtuelle [s, e2) ; retourne 0 si ok, -1 sinon (entrée verrouillée par g_lock)
 static int unit_range(entry_t *e, uint64_t u, uint64_t *s, uint64_t *e2) {
     if (u >= e->n_units) return -1;
+    if (e->kind == 4) {
+        const xnt_seg_t *seg = xnt_find_seg_by_unit(e, u);
+        if (!seg) return -1;
+        uint64_t lu = u - seg->unit_base;
+        *s = seg->vstart + lu * V7_BLK_BYTES;
+        *e2 = *s + V7_BLK_BYTES;
+        if (*e2 > seg->vend) *e2 = seg->vend;
+        if (*s >= seg->vend) return -1;
+        return 0;
+    }
     if (e->kind == 1) { uint64_t b = e->shift + u*V7_BLK_BYTES; *s = b; *e2 = b + V7_BLK_BYTES; }
     else { *s = u*e->unit_bytes; *e2 = *s + e->unit_bytes; }
     if (*e2 > e->orig) *e2 = e->orig;
@@ -422,7 +789,27 @@ static __attribute__((noinline)) int unit_decode_raw(entry_t *e, uint64_t u) {
     uint64_t s = 0, e2 = 0;
     if (unit_range(e, u, &s, &e2) != 0) return -1;
     int rc = 0;
-    if (e->kind == 1) {
+    if (e->kind == 4) {
+        const xnt_seg_t *seg = xnt_find_seg_by_unit(e, u);
+        if (!seg) return -1;
+        uint64_t lu = u - seg->unit_base;
+        size_t len = (size_t)(e2 - s);
+        if (seg->kind == 0) {
+            memcpy(e->cc_buf, e->xnt_st_hdr + lu * V7_BLK_BYTES, len);
+        } else if (seg->kind == 2) {
+            uint64_t off = e->xnt_body_off + seg->xnt_off + lu * V7_BLK_BYTES;
+            if (off > e->xsz || len > e->xsz - off) rc = -1;
+            else memcpy(e->cc_buf, e->xbuf + off, len);
+        } else {
+            uint64_t po = e->xnt_body_off + seg->xnt_off;
+            uint64_t oo = po + seg->payload_len;
+            if (oo + (lu + 1) * 8 > e->xsz) return -1;
+            uint64_t bo = xnt_u64_le(e->xbuf + oo + lu * 8);
+            uint64_t be = (lu + 1 < seg->n_units) ? xnt_u64_le(e->xbuf + oo + (lu + 1) * 8) : seg->payload_len;
+            if (be < bo || be > seg->payload_len || po + be > e->xsz) return -1;
+            rc = xnt_dec_blk_safe(e->xbuf + po + bo, (size_t)(be - bo), (uint16_t *)e->cc_buf);
+        }
+    } else if (e->kind == 1) {
         uint64_t o = offs_at(e->xbuf, 24, u);
         if (!v7_blk_safe(e->xbuf, o, e->xsz)) rc = -1;
         else xeno_v7_dec_blk(e->xbuf + o, (uint16_t *)e->cc_buf);
@@ -448,6 +835,7 @@ static int unit_decode(entry_t *e, uint64_t u) { // 0 ok ; utilise cc_buf ; -1 =
 // relâche les pages du conteneur compressé correspondant aux unités [u0, u1) (déjà consommées) :
 // mapping privé lecture seule -> MADV_DONTNEED est sûr (un ré-accès relit depuis le fichier)
 static void xbuf_release(entry_t *e, uint64_t u0, uint64_t u1) {
+    if (e->kind == 4) return;
     if (u1 <= u0 || u1 > e->n_units) return;
     size_t hdr = (e->kind == 1) ? 24 : 20;
     uint64_t a = offs_at(e->xbuf, hdr, u0), b = (u1 < e->n_units) ? offs_at(e->xbuf, hdr, u1) : e->xsz;
@@ -468,6 +856,13 @@ static void unit_bounds(entry_t *e, uint64_t u, uint64_t *s, uint64_t *e2) {
     if (*e2 > e->orig) *e2 = e->orig;
 }
 static uint64_t unit_of(entry_t *e, uint64_t off) {
+    if (e->kind == 4) {
+        const xnt_seg_t *seg = xnt_find_seg_by_off(e, off < e->orig ? off : e->orig - 1);
+        if (!seg) return e->n_units - 1;
+        uint64_t lu = (off <= seg->vstart) ? 0 : (off - seg->vstart) / V7_BLK_BYTES;
+        if (lu >= seg->n_units) lu = seg->n_units - 1;
+        return seg->unit_base + lu;
+    }
     uint64_t base = (e->kind == 1) ? e->shift : 0;
     uint64_t u = off < base ? 0 : (off - base) / e->unit_bytes;
     return u >= e->n_units ? e->n_units - 1 : u;
@@ -687,6 +1082,7 @@ static void entry_release_resources(entry_t *e) {
     if (e->own_fd >= 0 && e->own_fd != e->memfd) real_close(e->own_fd); // le memfd "app" est fermé par l'app elle-même
     free(e->wk); free(e->cc_buf); free(e->pwritten); free(e->ring);
     free(e->fcnt); free(e->luse);
+    free(e->xnt_segs); free(e->xnt_st_hdr);
     // purge des régions restantes (sécurité)
     region_t **pp = &g_regions;
     while (*pp) { if ((*pp)->e == e) { region_t *d = *pp; *pp = d->next; free(d); } else pp = &(*pp)->next; }
@@ -870,39 +1266,145 @@ static __attribute__((noinline)) uint8_t *slurp_xeno(const char *xpath, size_t *
     *xsz = sz;
     return res;
 }
-// lit seulement la taille virtuelle (pour stat)
-static uint64_t xeno_orig_size(const char *path) {
-    char xpath[1024];
-    if (!fmt_xeno_path(path, xpath, sizeof xpath)) return 0; // statx(fd, NULL|"") : sonde Rust std / AT_EMPTY_PATH
+static uint64_t xnt_orig_size(const char *path) {
+    if (!xnt_wanted() || !path_is_safetensors(path)) return 0;
+    char xpath[1024]; snprintf(xpath, sizeof xpath, "%s.xnt", path);
     int fd = (int)syscall(__NR_openat, AT_FDCWD, xpath, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { real_close(fd); return 0; }
-    uint8_t b[24]; ssize_t r = syscall(__NR_pread64, fd, b, sizeof b, (off_t)0); // en-tête seulement
+    uint8_t mh[8];
+    ssize_t r = syscall(__NR_pread64, fd, mh, 8, (off_t)0);
+    if (r != 8 || memcmp(mh, XENO_MAGIC_XNT1, 4) != 0) { real_close(fd); return 0; }
+    uint32_t hlen = xnt_u32_le(mh + 4);
+    if (hlen == 0 || hlen > (64u << 20)) { real_close(fd); return 0; }
+    uint8_t *hb = malloc(hlen);
+    if (!hb) { real_close(fd); return 0; }
+    size_t got = 0;
+    while (got < hlen) {
+        ssize_t k = syscall(__NR_pread64, fd, hb + got, hlen - got, (off_t)(8 + got));
+        if (k <= 0) { free(hb); real_close(fd); return 0; }
+        got += (size_t)k;
+    }
     real_close(fd);
-    if (r < 13) return 0;
-    size_t xsz = (size_t)r; // octets d'en-tête disponibles
-    uint64_t orig = 0;
-    if (!memcmp(b, XENO_MAGIC_V2, 4) && xsz >= 24) memcpy(&orig, b+8, 8);
-    else if (!memcmp(b, XENO_MAGIC_GEN, 4) && xsz >= 20) memcpy(&orig, b+4, 8);
-    else if (!memcmp(b, XENO_MAGIC_V1, 4) && xsz >= 20) memcpy(&orig, b+4, 8);
-    else if (!memcmp(b, "XN27", 4) && xsz >= 13) { if (b[4] & 0x80) memcpy(&orig, b+5, 8); else { uint32_t o; memcpy(&o, b+5, 4); orig = o; } }
-    return orig;
+    xnt_raw_entry_t *ents = NULL; size_t n_ents = 0;
+    uint8_t *st_hdr = NULL; uint64_t st_hdr_len = 0, data_bytes = 0, total = 0;
+    if (xnt_parse_header(hb, hlen, &ents, &n_ents) == 0 &&
+        xnt_build_st_header(ents, n_ents, &st_hdr, &st_hdr_len, &data_bytes) == 0) {
+        total = st_hdr_len + data_bytes;
+    }
+    free(hb); free(ents); free(st_hdr);
+    return total;
+}
+// lit seulement la taille virtuelle (pour stat) ; si out_xpath != NULL, y écrit le chemin du conteneur trouvé
+static uint64_t xeno_orig_size_ex(const char *path, char *out_xpath, size_t xcap) {
+    if (!path || !path[0]) return 0;       // statx(fd, NULL|"") : sonde Rust std / AT_EMPTY_PATH
+    size_t plen = strlen(path);
+    if ((plen >= 5 && !strcmp(path + plen - 5, ".xeno")) ||
+        (plen >= 4 && !strcmp(path + plen - 4, ".xnt"))) return 0;
+    char xpath[1024]; snprintf(xpath, sizeof xpath, "%s.xeno", path);
+    int fd = (int)syscall(__NR_openat, AT_FDCWD, xpath, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        uint8_t b[24]; ssize_t r = syscall(__NR_pread64, fd, b, sizeof b, (off_t)0); // en-tête seulement
+        real_close(fd);
+        if (r >= 13) {
+            size_t xsz = (size_t)r;
+            uint64_t orig = 0;
+            if (!memcmp(b, XENO_MAGIC_V2, 4) && xsz >= 24) memcpy(&orig, b+8, 8);
+            else if (!memcmp(b, XENO_MAGIC_GEN, 4) && xsz >= 20) memcpy(&orig, b+4, 8);
+            else if (!memcmp(b, XENO_MAGIC_V1, 4) && xsz >= 20) memcpy(&orig, b+4, 8);
+            else if (!memcmp(b, "XN27", 4) && xsz >= 13) { if (b[4] & 0x80) memcpy(&orig, b+5, 8); else { uint32_t o; memcpy(&o, b+5, 4); orig = o; } }
+            if (orig && out_xpath) snprintf(out_xpath, xcap, "%s", xpath);
+            if (orig) return orig;
+        }
+    }
+    uint64_t xo = xnt_orig_size(path);
+    if (xo && out_xpath) snprintf(out_xpath, xcap, "%s.xnt", path);
+    return xo;
 }
 
 // crée l'entrée + memfd (lazy : sans décodage ; eager : décodage complet). retourne fd memfd ou -1
 static void install_fault_handler(void);
 static int open_xeno(const char *path, int oflags) {
     char xpath[1024];
-    if (!fmt_xeno_path(path, xpath, sizeof xpath)) return -1;
-    size_t xsz; uint8_t *xbuf = slurp_xeno(xpath, &xsz);
+    size_t xsz = 0; uint8_t *xbuf = NULL;
+    int is_xnt_candidate = 0;
+    if (fmt_xeno_path(path, xpath, sizeof xpath)) {
+        size_t plen = strlen(path);
+        if (!(plen >= 4 && !strcmp(path + plen - 4, ".xnt"))) {
+            xbuf = slurp_xeno(xpath, &xsz);
+        }
+    }
+    if (!xbuf && xnt_wanted() && path_is_safetensors(path)) {
+        int n = snprintf(xpath, sizeof xpath, "%s.xnt", path);
+        if (n > 0 && (size_t)n < sizeof xpath) {
+            xbuf = slurp_xeno(xpath, &xsz);
+            is_xnt_candidate = 1;
+        }
+    }
     if (!xbuf) return -1;
 
     entry_t *e = calloc(1, sizeof *e);
     if (!e) { real_munmap(xbuf, xsz); return -ENOMEM; }
     e->memfd = -1; e->own_fd = -1; e->cc_unit = -1;
     int ok = 0;
-    if (!memcmp(xbuf, XENO_MAGIC_V2, 4) && xsz >= 24) {
+    if (is_xnt_candidate) {
+        if (xsz >= 8 && !memcmp(xbuf, XENO_MAGIC_XNT1, 4)) {
+            uint32_t hlen = xnt_u32_le(xbuf + 4);
+            if (hlen > 0 && hlen <= (64u << 20) && (uint64_t)8 + hlen <= xsz) {
+                uint64_t body_off = (uint64_t)8 + hlen;
+                xnt_raw_entry_t *ents = NULL; size_t n_ents = 0;
+                if (xnt_parse_header(xbuf + 8, hlen, &ents, &n_ents) == 0) {
+                    uint8_t *st_hdr = NULL; uint64_t st_hdr_len = 0, data_bytes = 0;
+                    if (xnt_build_st_header(ents, n_ents, &st_hdr, &st_hdr_len, &data_bytes) == 0) {
+                        xnt_seg_t *segs = calloc(n_ents + 1, sizeof *segs);
+                        if (segs) {
+                            uint64_t ucur = 0, vcur = 0;
+                            int valid = 1;
+                            segs[0].vstart = 0; segs[0].vend = st_hdr_len;
+                            segs[0].unit_base = 0;
+                            segs[0].n_units = (st_hdr_len + V7_BLK_BYTES - 1) / V7_BLK_BYTES;
+                            segs[0].kind = 0;
+                            ucur += segs[0].n_units;
+                            vcur = st_hdr_len;
+                            for (size_t i = 0; i < n_ents; i++) {
+                                const xnt_raw_entry_t *re = &ents[i];
+                                if (re->offset > xsz - body_off || re->stored_len > xsz - body_off - re->offset) { valid = 0; break; }
+                                xnt_seg_t *sg = &segs[i + 1];
+                                sg->vstart = vcur; sg->vend = vcur + re->raw_len;
+                                sg->unit_base = ucur;
+                                sg->xnt_off = re->offset;
+                                sg->payload_len = re->payload_len;
+                                sg->off_len = re->off_len;
+                                sg->stored_len = re->stored_len;
+                                sg->n_elems = re->n_elems;
+                                if (re->is_bf16) {
+                                    uint64_t nb = (re->n_elems + XENO_V7_BLK - 1) / XENO_V7_BLK;
+                                    if (re->raw_len != re->n_elems * 2 ||
+                                        re->off_len != nb * 8 ||
+                                        re->payload_len + re->off_len != re->stored_len || nb == 0) { valid = 0; break; }
+                                    sg->kind = 1; sg->n_units = nb;
+                                } else {
+                                    if (re->stored_len != re->raw_len) { valid = 0; break; }
+                                    sg->kind = 2;
+                                    sg->n_units = re->raw_len ? (re->raw_len + V7_BLK_BYTES - 1) / V7_BLK_BYTES : 0;
+                                }
+                                ucur += sg->n_units;
+                                vcur = sg->vend;
+                            }
+                            if (valid && vcur > 0 && vcur <= XNFS_MAX_ORIG) {
+                                e->kind = 4; e->orig = vcur; e->n_units = ucur; e->unit_bytes = V7_BLK_BYTES;
+                                e->xnt_segs = segs; e->xnt_n_segs = n_ents + 1;
+                                e->xnt_st_hdr = st_hdr; e->xnt_st_hdr_len = st_hdr_len; e->xnt_body_off = body_off;
+                                st_hdr = NULL; segs = NULL; ok = 1;
+                            }
+                            free(segs);
+                        }
+                        free(st_hdr);
+                    }
+                    free(ents);
+                }
+            }
+        }
+    } else if (!memcmp(xbuf, XENO_MAGIC_V2, 4) && xsz >= 24) {
         uint8_t ver = xbuf[4], shift = xbuf[5];
         uint64_t nblk; memcpy(&nblk, xbuf+16, 8);
         memcpy(&e->orig, xbuf+8, 8);
@@ -936,18 +1438,19 @@ static int open_xeno(const char *path, int oflags) {
         if (e->orig > 0 && e->orig <= XN27_MAX_MONO) { e->kind = 3; e->n_units = 1; e->unit_bytes = 0; ok = 1; }
     }
     if (!ok || e->orig == 0) {
-        // magie XENO reconnue mais entête incohérent : conteneur corrompu -> EIO (pas « absent »)
+        // magie XENO/XNT1 reconnue mais entête incohérent : conteneur corrompu -> EIO (pas « absent »)
         int known = xsz >= 4 && (!memcmp(xbuf, XENO_MAGIC_V2, 4) || !memcmp(xbuf, XENO_MAGIC_GEN, 4) ||
-                                 !memcmp(xbuf, XENO_MAGIC_V1, 4) || !memcmp(xbuf, "XN27", 4));
-        real_munmap(xbuf, xsz); free(e); return known ? -EIO : -1;
+                                 !memcmp(xbuf, XENO_MAGIC_V1, 4) || !memcmp(xbuf, "XN27", 4) ||
+                                 !memcmp(xbuf, XENO_MAGIC_XNT1, 4));
+        real_munmap(xbuf, xsz); free(e->xnt_segs); free(e->xnt_st_hdr); free(e); return known ? -EIO : -1;
     }
 
-    e->lazy = lazy_wanted() && (e->kind == 1 || e->kind == 2) && e->orig >= lazy_min();
+    e->lazy = lazy_wanted() && (e->kind == 1 || e->kind == 2 || e->kind == 4) && e->orig >= lazy_min();
     e->xbuf = xbuf; e->xsz = xsz;
     e->own_fd = (int)syscall(__NR_memfd_create, "xeno_vfs", MFD_CLOEXEC);
     if (e->own_fd < 0 || syscall(__NR_ftruncate, e->own_fd, (off_t)e->orig) != 0) {
         if (e->own_fd >= 0) real_close(e->own_fd);
-        real_munmap(xbuf, xsz); free(e); return -1;
+        real_munmap(xbuf, xsz); free(e->xnt_segs); free(e->xnt_st_hdr); free(e); return -1;
     }
     // Rouvrir le memfd en O_RDONLY réel pour l'appelant (O_CLOEXEC préservé).
     {
@@ -979,7 +1482,42 @@ static int open_xeno(const char *path, int oflags) {
         if (e->kind == 1 && e->shift == 1) pw(e->own_fd, xbuf + 24 + e->n_units*8, 1, 0); // octet de tête
     } else {
         // eager : décodage complet
-        if (e->kind == 3) {
+        if (e->kind == 4) {
+            void *m = mmap(NULL, (size_t)e->orig, PROT_READ|PROT_WRITE, MAP_SHARED, e->own_fd, 0);
+            if (m == MAP_FAILED) goto fail;
+            memcpy(m, e->xnt_st_hdr, (size_t)e->xnt_st_hdr_len);
+            int bad = 0;
+            for (size_t si = 1; si < e->xnt_n_segs && !bad; si++) {
+                const xnt_seg_t *sg = &e->xnt_segs[si];
+                if (sg->kind == 2) {
+                    uint64_t len = sg->vend - sg->vstart;
+                    memcpy((uint8_t *)m + sg->vstart, xbuf + e->xnt_body_off + sg->xnt_off, (size_t)len);
+                } else {
+                    uint64_t po = e->xnt_body_off + sg->xnt_off;
+                    uint64_t oo = po + sg->payload_len;
+                    #pragma omp parallel for schedule(static)
+                    for (int64_t b = 0; b < (int64_t)sg->n_units; b++) {
+                        if (__atomic_load_n(&bad, __ATOMIC_RELAXED)) continue;
+                        uint64_t bo = xnt_u64_le(xbuf + oo + (uint64_t)b * 8);
+                        uint64_t be = ((uint64_t)b + 1 < sg->n_units) ? xnt_u64_le(xbuf + oo + ((uint64_t)b + 1) * 8) : sg->payload_len;
+                        if (be < bo || be > sg->payload_len || po + be > xsz) {
+                            __atomic_store_n(&bad, 1, __ATOMIC_RELAXED);
+                            continue;
+                        }
+                        uint16_t tmp[XENO_V7_BLK];
+                        if (xnt_dec_blk_safe(xbuf + po + bo, (size_t)(be - bo), tmp) != 0) {
+                            __atomic_store_n(&bad, 1, __ATOMIC_RELAXED);
+                            continue;
+                        }
+                        uint64_t at = sg->vstart + (uint64_t)b * V7_BLK_BYTES;
+                        uint64_t len = sg->vend - at; if (len > V7_BLK_BYTES) len = V7_BLK_BYTES;
+                        memcpy((uint8_t *)m + at, tmp, (size_t)len);
+                    }
+                }
+            }
+            munmap(m, (size_t)e->orig);
+            if (__atomic_load_n(&bad, __ATOMIC_RELAXED)) goto fail;
+        } else if (e->kind == 3) {
             uint8_t *tmp = malloc((size_t)e->orig + 64);
             if (!tmp) goto fail;
             volatile size_t got = 0;
@@ -1502,19 +2040,14 @@ int munmap(void *a, size_t len) {
 }
 
 // ------------------------------------------------------------------ hooks stat & access
-static int stat_fallback(const char *hp, uint64_t o, struct stat *b) {
-    char x[1024];
-    if (!fmt_xeno_path(hp, x, sizeof x)) return -1;
-    if (real_stat(x, b) == 0) { b->st_size = (off_t)o; return 0; }
-    return -1;
-}
 int stat(const char *p, struct stat *b) {
     init_hooks();
     int rc = real_stat(p, b);
     if (rc != 0 && errno == ENOENT) {
         int se = errno;
-        uint64_t o = xeno_orig_size(p);
-        if (o && stat_fallback(p, o, b) == 0) return 0;
+        char x[1024];
+        uint64_t o = xeno_orig_size_ex(p, x, sizeof x);
+        if (o && real_stat(x, b) == 0) { b->st_size = (off_t)o; return 0; }
         errno = se;
     }
     return rc;
@@ -1524,9 +2057,9 @@ int stat64(const char *p, struct stat64 *b) {
     int rc = real_stat64(p, b);
     if (rc != 0 && errno == ENOENT) {
         int se = errno;
-        uint64_t o = xeno_orig_size(p);
         char x[1024];
-        if (o && fmt_xeno_path(p, x, sizeof x) && real_stat64(x, b) == 0) { b->st_size = (off64_t)o; return 0; }
+        uint64_t o = xeno_orig_size_ex(p, x, sizeof x);
+        if (o && real_stat64(x, b) == 0) { b->st_size = (off64_t)o; return 0; }
         errno = se;
     }
     return rc;
@@ -1537,9 +2070,9 @@ int lstat(const char *p, struct stat *b) {
     int rc = fn(p, b);
     if (rc != 0 && errno == ENOENT) {
         int se = errno;
-        uint64_t o = xeno_orig_size(p);
         char x[1024];
-        if (o && fmt_xeno_path(p, x, sizeof x) && fn(x, b) == 0) { b->st_size = (off_t)o; return 0; }
+        uint64_t o = xeno_orig_size_ex(p, x, sizeof x);
+        if (o && fn(x, b) == 0) { b->st_size = (off_t)o; return 0; }
         errno = se;
     }
     return rc;
@@ -1550,9 +2083,9 @@ int lstat64(const char *p, struct stat64 *b) {
     int rc = fn(p, b);
     if (rc != 0 && errno == ENOENT) {
         int se = errno;
-        uint64_t o = xeno_orig_size(p);
         char x[1024];
-        if (o && fmt_xeno_path(p, x, sizeof x) && fn(x, b) == 0) { b->st_size = (off64_t)o; return 0; }
+        uint64_t o = xeno_orig_size_ex(p, x, sizeof x);
+        if (o && fn(x, b) == 0) { b->st_size = (off64_t)o; return 0; }
         errno = se;
     }
     return rc;
@@ -1562,10 +2095,9 @@ int fstatat(int d, const char *p, struct stat *b, int flags) {
     int rc = real_fstatat(d, p, b, flags);
     if (rc != 0 && errno == ENOENT) {
         int se = errno;
-        char ab[1024]; const char *hp = hook_path(d, p, ab, sizeof ab);
-        uint64_t o = xeno_orig_size(hp);
-        char x[1024];
-        if (o && fmt_xeno_path(hp, x, sizeof x) && real_fstatat(AT_FDCWD, x, b, flags) == 0) { b->st_size = (off_t)o; return 0; }
+        char ab[1024], x[1024]; const char *hp = hook_path(d, p, ab, sizeof ab);
+        uint64_t o = xeno_orig_size_ex(hp, x, sizeof x);
+        if (o && (real_fstatat(AT_FDCWD, x, b, flags) == 0 || real_stat(x, b) == 0)) { b->st_size = (off_t)o; return 0; }
         errno = se;
     }
     return rc;
@@ -1576,10 +2108,9 @@ int statx(int d, const char *p, int flags, unsigned int mask, struct statx *b) {
     int rc = real_statx(d, p, flags, mask, b);
     if (rc != 0 && errno == ENOENT) {
         int se = errno;
-        char ab[1024]; const char *hp = hook_path(d, p, ab, sizeof ab);
-        uint64_t o = xeno_orig_size(hp);
-        char x[1024];
-        if (o && fmt_xeno_path(hp, x, sizeof x) && real_statx(AT_FDCWD, x, flags, mask, b) == 0) { b->stx_size = (off_t)o; return 0; }
+        char ab[1024], x[1024]; const char *hp = hook_path(d, p, ab, sizeof ab);
+        uint64_t o = xeno_orig_size_ex(hp, x, sizeof x);
+        if (o && real_statx(AT_FDCWD, x, flags, mask, b) == 0) { b->stx_size = (off_t)o; return 0; }
         errno = se;
     }
     return rc;
@@ -1588,13 +2119,21 @@ int statx(int d, const char *p, int flags, unsigned int mask, struct statx *b) {
 int access(const char *p, int mode) {
     init_hooks();
     int (*fn)(const char *, int) = real_access;
+#ifdef __NR_access
     int rc = fn ? fn(p, mode) : (int)syscall(__NR_access, p, mode);
+#else
+    int rc = fn ? fn(p, mode) : (int)syscall(__NR_faccessat, AT_FDCWD, p, mode);
+#endif
     if (rc != 0 && errno == ENOENT) {
         int se = errno;
         char x[1024];
-        if (fmt_xeno_path(p, x, sizeof x) && xeno_orig_size(p)) {
+        if (xeno_orig_size_ex(p, x, sizeof x)) {
             if (mode & (W_OK | X_OK)) { errno = EACCES; return -1; }
+#ifdef __NR_access
             return fn ? fn(x, mode) : (int)syscall(__NR_access, x, mode);
+#else
+            return fn ? fn(x, mode) : (int)syscall(__NR_faccessat, AT_FDCWD, x, mode);
+#endif
         }
         errno = se;
     }
@@ -1608,7 +2147,7 @@ int faccessat(int d, const char *p, int mode, int flags) {
         int se = errno;
         char ab[1024]; const char *hp = hook_path(d, p, ab, sizeof ab);
         char x[1024];
-        if (fmt_xeno_path(hp, x, sizeof x) && xeno_orig_size(hp)) {
+        if (xeno_orig_size_ex(hp, x, sizeof x)) {
             if (mode & (W_OK | X_OK)) { errno = EACCES; return -1; }
             return fn ? fn(AT_FDCWD, x, mode, flags) : (int)syscall(__NR_faccessat, AT_FDCWD, x, mode);
         }
