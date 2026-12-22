@@ -1,5 +1,7 @@
 # CI Proof & Verbatim Outputs (`bahira/xeno-osfs`)
 
+> **Latest verified green run (2026-12-22):** commit **`015c7aa`** (`main`, `XVM v1–v5` taxonomy update) — `XENO-OS CI` **[#50963217272](https://github.com/bahira/xeno-osfs/actions/runs/50963217272)** (`linux` + `windows` PASS), `Shift-Left Gate` **[#50963217600](https://github.com/bahira/xeno-osfs/actions/runs/50963217600)** PASS.
+
 Every measurement and output block below comes verbatim from GitHub Actions run **[#49662641739](https://github.com/bahira/xeno-osfs/actions/runs/49662641739)** on commit **`57f3366`** (`main`).
 
 | Job | Runner | Result | Link |

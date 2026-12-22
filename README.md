@@ -81,7 +81,7 @@ flowchart LR
 | [`osfs/xenofs_pack.c`](osfs/xenofs_pack.c) | Auto-aligning (`shift 0/1`) `XNF2` v7 BF16 + `XN2G` 2 MiB chunk packer |
 | [`osfs/asm/`](osfs/asm/) | Pure x86-64 `AVX2` v7 block decoders (`GAS` + `NASM`), bit-exact vs C (measured Xeon 2.0 GHz: **`4.7 GB/s`** median after `vbroadcasti128` fix vs `2.9 GB/s` before; CI `ubuntu-latest`: `5.9 GB/s` pre-fix vs `6.3 GB/s` C intrinsics) |
 | [`osfs/xl_bridge/`](osfs/xl_bridge/README.md) | `XL` (`xeno-lang`) BF16 kernel executed zero-copy over compressed `.xeno` files (`Linux` & `Windows`) |
-| [`osfs/vm/`](osfs/vm/README.md) | **`XVM`** bytecode tensor VM (`XVM v4`, unique to `xeno-osfs`) & `xvm train` — see [`docs/XVM_TAXONOMY.md`](docs/XVM_TAXONOMY.md) |
+| [`osfs/vm/`](osfs/vm/README.md) | **`XVM`** bytecode tensor VM (`XVM v4`, unique to `xeno-osfs`) & `xvm train` — see [`docs/XVM_TAXONOMY.md`](docs/XVM_TAXONOMY.md) (`XVM v1–v5` incl. `xeno-lang` `XVM v5`) |
 
 ---
 
