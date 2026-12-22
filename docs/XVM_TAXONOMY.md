@@ -1,6 +1,6 @@
 # XVM / VM Taxonomy in the `bahira` Ecosystem
 
-The acronym **`XVM`** currently refers to **four distinct, incompatible implementations** across the `bahira` repositories, plus three adjacent VM/bare-metal projects. This document clarifies each entity's actual scope, implementation, and limits.
+The acronym **`XVM`** currently refers to **five distinct implementations** across the `bahira` repositories, plus three adjacent VM/bare-metal projects. This document clarifies each entity's actual scope, implementation, and limits.
 
 | # | Name / Repository | Actual Mechanism | Primary Source |
 | :- | :--- | :--- | :--- |
@@ -8,6 +8,7 @@ The acronym **`XVM`** currently refers to **four distinct, incompatible implemen
 | 2 | **`bahira/xeno/tools` (`XVM v2`)** | Dashboard event arena (`XVMEventArena`: `zlib` slabs + `SHA-256` verify + `xl_xvm_pick_victim`, optional `max_backing_bytes`) | `bahira/xeno`: `tools/xvm_dashboard_core.py`, `tools/kernels/dashboard_xl_runtime.c` |
 | 3 | **`xeno-osfs` (`libxenofs.c` = `XVM v3`)** | Transparent compressed VFS (`LD_PRELOAD` `PROT_NONE`/`SIGSEGV` + `FALLOC_FL_PUNCH_HOLE` FIFO/LFU/aging-LFU memfd window on Linux; Win32 IAT on Windows). Described as "XVM (XENO Virtual Memory)" in `bahira/xeno/docs/data/ecosystem_status.json:24`. **Source of truth for `core/xeno_core.h` and `osfs/libxenofs.c` is `bahira/xeno`.** | `osfs/libxenofs.c`, `osfs/win/xenofs_win.c`, `core/xeno_core.h` |
 | 4 | **`xeno-osfs/osfs/vm/` (`XVM v4`)** | Bytecode tensor VM (8 opcodes: `NOP`, `RMSNORM`, `GEMV_BF16`, `ACT`, `SWIGLU`, `ADD`, `SOFTMAX_ARGMAX`, `HALT`) executing XL-compiled C99 kernels over `.xeno` BF16 banks via `XENO-OS`. Present **only** in `bahira/xeno-osfs`. | `osfs/vm/{xvm.h,xvm.c,xvm_cli.c,xvm_kernels.c}` |
+| 5 | **`xeno-lang` (`XVM v5`)** | Persistent Mode checkpoint arena (`XVMPersistentArena`: `zlib` cold slabs + `SHA-256` verified restore + bounded hot RAM + XL-compiled `xl_persistent_xvm_arena_evict_i32` aging-utility eviction protecting pinned champions) for deadline-driven optimization runs. | `bahira/xeno-lang`: `tests/persistent_engine.xl`, `tools/persistent_runner.py` |
 
 ## Related Projects (Not "XVM")
 
