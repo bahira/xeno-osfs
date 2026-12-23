@@ -550,7 +550,8 @@ static int xnt_parse_header(const uint8_t *hdr, size_t hlen, xnt_raw_entry_t **o
                             if (j.p < j.end && *j.p == ']') break;
                             goto xfail;
                         }
-                        if (j.p >= j.end || *j.p != ']') goto xfail; j.p++;
+                        if (j.p >= j.end || *j.p != ']') goto xfail;
+                        j.p++;
                     }
                     else if (!strcmp(fk, "raw_len")) { if (xj_u64(&j, &en->raw_len) != 0) goto xfail; }
                     else if (!strcmp(fk, "n")) { if (xj_u64(&j, &en->n_elems) != 0) goto xfail; }
@@ -564,13 +565,15 @@ static int xnt_parse_header(const uint8_t *hdr, size_t hlen, xnt_raw_entry_t **o
                     if (j.p < j.end && *j.p == '}') break;
                     goto xfail;
                 }
-                if (j.p >= j.end || *j.p != '}') goto xfail; j.p++;
+                if (j.p >= j.end || *j.p != '}') goto xfail;
+                j.p++;
                 n++; xj_ws(&j);
                 if (j.p < j.end && *j.p == ',') { j.p++; continue; }
                 if (j.p < j.end && *j.p == ']') break;
                 goto xfail;
             }
-            if (j.p >= j.end || *j.p != ']') goto xfail; j.p++;
+            if (j.p >= j.end || *j.p != ']') goto xfail;
+            j.p++;
         } else { if (xj_skip(&j) != 0) goto xfail; }
         xj_ws(&j);
         if (j.p < j.end && *j.p == ',') { j.p++; continue; }
