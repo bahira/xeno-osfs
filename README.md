@@ -93,7 +93,7 @@ flowchart LR
 | :--- | :--- | :--- | :--- |
 | **`M1` `XENO-PTE`** | [`osfs/xeno_pte_adapter.h`](osfs/xeno_pte_adapter.h) | **`313.6–402.3 µs`** vs `3 174–6 308 µs` `memcpy` (**`9.6×–15.7×`**) | `Private_Dirty=0 kB`, 4K/16K page-size aware, 5 CRC32C rejections |
 | **`M2` `XENO-LAZARUS`** | [`core/crc32c.h`](core/crc32c.h), [`core/xeno_crc32c_heal.h`](core/xeno_crc32c_heal.h) | **`7.05–8.11 ms`** (16 MiB), MITM 256⁴ **`2.98–3.40 ms`** | E2E `XENO_OS_HEAL=1` restores exact SHA-256 (`28/28` PASS) |
-| **Upstream Parity** | 11/11 shared files with `bahira/xeno` | **MD5 identical (`11/11`)** | Incl. `libxenofs.c`, `xenofs_pack.c`, `asm v7`, Win32 & `uffd` |
+| **Upstream Parity** | 34 shared files with `bahira/xeno` (`core/`, `osfs/`, `tests/`) | **`25/34` on `main` (`4abebbd`) · `34/34` SHA-256** w/ backport `da84257` | `linux-arm64` (`ubuntu-24.04-arm`) CI live via [#6](https://github.com/bahira/xeno-osfs/pull/6) (`31263c9`); backport pending merge into `bahira/xeno` |
 
 | Suite / Benchmark | Measured Output | Environment |
 | :--- | :--- | :--- |
