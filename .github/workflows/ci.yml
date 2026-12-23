@@ -25,6 +25,25 @@ jobs:
       - name: XVM (XENO Virtual Tensor Machine + SPEAR fast-slots + bound pruning)
         run: bash tests/osfs_vm_test.sh
 
+  linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build XENO-OS shared library and packer (aarch64 NEON)
+        run: |
+          gcc -O3 -mcpu=native -fopenmp -shared -fPIC osfs/libxenofs.c -o osfs/libxenofs.so -ldl -lm -Wall
+          gcc -O3 -mcpu=native -fopenmp osfs/xenofs_pack.c -o osfs/xenofs_pack -lm -Wall
+      - name: XENO-OS v2 VFS suite (aarch64)
+        run: bash tests/osfs_test.sh
+      - name: XENO-OS v2 forced lazy mode 1 MiB (aarch64)
+        run: XENO_OS_LAZY_MIN=0 XENO_OS_LAZY_WINDOW_MB=1 bash tests/osfs_test.sh
+      - name: XENO-OS v3 LAZY suite (aarch64)
+        run: bash tests/osfs_lazy_test.sh
+      - name: XL kernel inside XENO-OS (aarch64)
+        run: bash tests/osfs_xl_test.sh
+      - name: XVM over 2 MiB lazy window (aarch64)
+        run: bash tests/osfs_vm_test.sh
+
   windows:
     runs-on: windows-latest
     defaults:

@@ -113,7 +113,11 @@ chk "$HR" "$(LD_PRELOAD=$XP sha256sum "$TD/rnd.bin"|cut -d' ' -f1)" "XN2G random
 chk "2097152" "$(LD_PRELOAD=$XP stat -c %s "$TD/rnd.bin")" "XN2G statx"
 
 echo "== XN27 monolithique =="
-gcc $ARCH_FLAGS -Icore tests/xn27_pack.c -o "$TD/xeno" -lm
+if [ -f cli/xeno.c ]; then
+    gcc $ARCH_FLAGS cli/xeno.c cli/xeno_bf16.c cli/miniz/miniz.c cli/miniz/miniz_tdef.c cli/miniz/miniz_tinfl.c usecases/part3/external/unified4k_selfspec.c -DUNIFIED4K_LIB -o "$TD/xeno" -lm
+else
+    gcc $ARCH_FLAGS -Icore tests/xn27_pack.c -o "$TD/xeno" -lm
+fi
 HL=$(sha256sum README.md|cut -d' ' -f1)
 "$TD/xeno" c "$TD/doc.md" "$TD/doc.md.xeno" >/dev/null && rm "$TD/doc.md"
 chk "$HL" "$(LD_PRELOAD=$XP sha256sum "$TD/doc.md"|cut -d' ' -f1)" "XN27 mono sha256 après rm"
