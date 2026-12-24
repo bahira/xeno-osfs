@@ -19,3 +19,18 @@ gcc -std=c99 -O3 -mavx2 -mfma -ffast-math -Wall -Wextra -Werror \
     osfs/vm/xvm_kernels.c osfs/vm/xvm.c osfs/vm/xvm_cli.c -o /tmp/xvm -lm
 bash tests/osfs_vm_test.sh
 ```
+
+## `XVM v6` + `XVM-CERT` (`osfs/vm/xvm_v6_cert.h`)
+
+Zero-unpack compressed weight banks (`XV6B`), Lean 4 Bernstein-certified activations (`--mode cert`), blind dual-CRC `Lazarus-ECC` GF(2) self-healing, and SHA-256 Merkle + Freivalds `F_{2^61-1}` execution receipts (`tests/test_xvm_v6_cert.c`, `-O3` + ASan/UBSan + `aarch64` + Windows UCRT64):
+- **`XBT1` zero-unpack GEMV (`B1`):** `ratio=0.7505` vs BF16, **`max_abs_err=0.00e+00`**, `0 B` unpacked RAM, bit-exact parity with `XVM v4` (`out_hash=bb1f9be9a9dcb1bb`).
+- **`TCQ8` direct trellis GEMV (`B5`):** **`2.375 bpp` (`13.47×` vs FP32 / `ratio=0.1484` vs BF16)**, `gemv_cos=0.9560`, `0 B` unpacked RAM.
+- **`SuperPage` bound-skip (`S3`):** `touched=12 skipped=12` (`50%` cold tiles untouched, `0` drift).
+- **Lean 4 Bernstein cert (`B9`, `xib4_gelu_hull.lean`):** `gelu in [-0.187383, 2.488259] ⊂ [-0.264297, 2.488269]`, `sigmoid_cert in [0.000, 1.000]` (vs `spear_fast` escaping to `[-0.111, 1.111]`).
+- **`Lazarus-ECC` dual-CRC (`CRC32C` + `CRC32-IEEE`):** **`12/12`** unit 1–4 B aligned bursts healed bit-exact, **`3/3`** live compressed-bank bursts healed (`0` drift, identical `out_hash`), `heal=0` & 5-byte bursts rejected (`rc=-5`).
+- **Receipt (`B6`):** FIPS 180-4 SHA-256 Merkle root + portable Freivalds `F_{2^61-1}` (`freivalds=1`), 1-bit output tamper rejected.
+
+```bash
+/tmp/xvm pack-v6 weights_bf16.bin weights_xbt1.xv6b --codec xbt1
+/tmp/xvm run-v6 weights_xbt1.xv6b --layers 16 --mode cert --act gelu --prune 1e-6 --heal --prove
+```

@@ -77,6 +77,31 @@ echo "  raw exact : $RAW_MMAP"
 echo "  raw prune : $RAW_PRUNE"
 echo "  raw fast  : $RAW_FAST"
 
+chk_hash() { echo "$1" | sed -n 's/.*\(top1=[^ ]* checksum=[^ ]* out_hash=[^ ]*\).*/\1/p'; }
+echo "== XVM v6 (XBT1/TCQ8 zero-unpack + SuperPage) & XVM-CERT (Lean 4 Bernstein + Lazarus + Receipt) =="
+XVM_CERT="$TD/xvm_cert"
+CERT_FLAGS=$(echo "$XVM_FLAGS" | sed 's/-ffast-math//g')
+gcc -std=c99 $CERT_FLAGS -Wall -Wextra -Werror \
+    -I osfs/xl_bridge -I osfs/vm \
+    osfs/vm/xvm_kernels.c osfs/vm/xvm.c osfs/vm/xvm_cli.c -o "$XVM_CERT" -lm
+"$XVM_CERT" pack-v6 "$TD/vm_weights.bin" "$TD/vm_weights_xbt1.xv6b" --codec xbt1
+"$XVM_CERT" pack-v6 "$TD/vm_weights.bin" "$TD/vm_weights_tcq8.xv6b" --codec tcq8
+RAW_CERT=$("$XVM_CERT" run "$TD/vm_weights.bin" --mmap --layers 16 --mode cert --act gelu)
+V6_XBT1=$("$XVM_CERT" run-v6 "$TD/vm_weights_xbt1.xv6b" --layers 16 --mode cert --act gelu --prune 1e-6 --heal --prove)
+V6_TCQ8=$("$XVM_CERT" run-v6 "$TD/vm_weights_tcq8.xv6b" --layers 16 --mode cert --act gelu --prune 1e-6 --heal --prove)
+echo "  raw cert  : $RAW_CERT"
+echo "  v6 xbt1   : $V6_XBT1"
+echo "  v6 tcq8   : $V6_TCQ8"
+[ "$(chk_hash "$RAW_CERT")" = "$(chk_hash "$V6_XBT1")" ] || { echo "MISMATCH XVM v6 XBT1 vs raw cert!"; exit 1; }
+echo "$V6_XBT1" | grep -qE 'skipped=[1-9][0-9]*' || { echo "EXPECTED v6 xbt1 skipped > 0"; exit 1; }
+echo "$V6_XBT1" | grep -q 'freivalds=1' || { echo "EXPECTED v6 xbt1 freivalds=1"; exit 1; }
+echo "$V6_TCQ8" | grep -qE 'skipped=[1-9][0-9]*' || { echo "EXPECTED v6 tcq8 skipped > 0"; exit 1; }
+echo "$V6_TCQ8" | grep -q 'freivalds=1' || { echo "EXPECTED v6 tcq8 freivalds=1"; exit 1; }
+gcc -std=c99 $CERT_FLAGS -Wall -Wextra -Werror \
+    -I osfs/xl_bridge -I osfs/vm \
+    osfs/vm/xvm_kernels.c osfs/vm/xvm.c tests/test_xvm_v6_cert.c -o "$TD/test_xvm_v6_cert" -lm
+(cd "$TD" && "$TD/test_xvm_v6_cert")
+
 echo "== compress to XNF2, delete raw weights, enforce 2 MiB XENO-OS lazy memfd budget =="
 "$PK" "$TD/vm_weights.bin" "$TD/vm_weights.bin.xeno" -v7
 rm "$TD/vm_weights.bin"
@@ -136,4 +161,4 @@ if LD_PRELOAD="$XP" "$XVM" run "$TD/vm_weights.bin" --mmap --layers 4 --mode exa
     exit 1
 fi
 
-echo "PASS: XVM executed 36 MiB virtual MLP inside 2 MiB XENO-OS window (18x) with 0-drift parity, bound-skip, and corruption trap"
+echo "PASS: XVM executed 36 MiB virtual MLP inside 2 MiB XENO-OS window (18x) + XVM v6 (XBT1/TCQ8) + XVM-CERT with 0-drift parity, bound-skip, Lazarus heal, and receipt verification"

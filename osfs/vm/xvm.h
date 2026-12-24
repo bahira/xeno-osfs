@@ -8,6 +8,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "xvm_v6_cert.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -20,8 +22,9 @@ extern "C" {
 #define XVM_MAX_INSNS  4096u
 
 typedef enum {
-    XVM_MODE_EXACT = 0,      /* XL vectorized fast-math (exp_fast/erf_fast/log_fast) */
-    XVM_MODE_SPEAR_FAST = 1  /* SPEAR algebraic fast-slots (zero transcendentals) */
+    XVM_MODE_EXACT = 0,          /* XL vectorized fast-math (exp_fast/erf_fast/log_fast) */
+    XVM_MODE_SPEAR_FAST = 1,     /* SPEAR algebraic fast-slots (zero transcendentals) */
+    XVM_MODE_BERNSTEIN_CERT = 2  /* Lean 4 v4.16.0 Bernstein-certified activations (XVM-CERT) */
 } XvmMathMode;
 
 typedef enum {
@@ -41,7 +44,10 @@ typedef enum {
     XVM_OP_SWIGLU,
     XVM_OP_ADD,
     XVM_OP_SOFTMAX_ARGMAX,
-    XVM_OP_HALT
+    XVM_OP_HALT,
+    XVM_OP_GEMV_XBT1,
+    XVM_OP_GEMV_TCQ8,
+    XVM_OP_PROVE_STEP
 } XvmOpCode;
 
 typedef struct {
@@ -79,6 +85,7 @@ typedef struct {
     uint64_t out_hash;
     uint64_t tiles_touched;
     uint64_t tiles_skipped;
+    uint64_t tiles_healed;
     double elapsed_ms;
     int rc;
 } XvmState;
@@ -91,6 +98,9 @@ void xvm_prog_init(XvmProgram *p);
 int xvm_prog_emit(XvmProgram *p, XvmInsn insn);
 int xvm_build_mlp_program(XvmProgram *p, size_t n_tiles, int layers,
                           XvmMathMode mode, float prune_eps, int act_kind);
+int xvm_build_v6_program(XvmProgram *p, size_t n_tiles, int layers,
+                         XvmV6Codec codec, XvmMathMode mode, float prune_eps,
+                         int act_kind, int prove);
 
 typedef struct {
     char mode_name[24];
@@ -104,6 +114,9 @@ typedef struct {
 
 int xvm_exec(XvmState *st, const XvmProgram *prog, XvmBank *bank,
              const float *init_vec);
+int xvm_v6_exec(XvmState *st, XvmCertReceipt *receipt, const XvmProgram *prog,
+                XvmV6Bank *bank, const float *init_vec,
+                int heal_enabled, int prove_enabled);
 
 int xvm_run_train(const char *weights_path, int use_mmap,
                   const char *dataset_name, int epochs, float lr,

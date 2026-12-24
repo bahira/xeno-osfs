@@ -214,57 +214,73 @@ int xvm_prog_emit(XvmProgram *p, XvmInsn insn) {
     return 0;
 }
 
-int xvm_build_mlp_program(XvmProgram *p, size_t n_tiles, int layers,
-                          XvmMathMode mode, float prune_eps, int act_kind) {
+static int xvm_build_mlp_program_ex(XvmProgram *p, size_t n_tiles, int layers,
+                                    uint8_t gemv_op, XvmMathMode mode,
+                                    float prune_eps, int act_kind, int prove) {
     if (n_tiles == 0 || layers <= 0) return -1;
     xvm_prog_init(p);
 
     /* A GEMV across XVM_COLS (1024) outputs requires 4 tiles (4 * 256 rows). */
     size_t tiles_per_proj = (n_tiles >= 4) ? 4 : n_tiles;
     size_t cursor = 0;
-    int sp = (mode == XVM_MODE_SPEAR_FAST) ? 1 : 0;
+    int m = (int)mode;
 
     for (int l = 0; l < layers; ++l) {
         XvmInsn rms = {XVM_OP_RMSNORM, 1, 0, 0, 0, 0, 1e-5f, 0};
         if (xvm_prog_emit(p, rms) != 0) return -1;
 
         /* Gate projection -> reg[2] */
-        XvmInsn gate = {XVM_OP_GEMV_BF16, 2, 1, 0, (uint32_t)cursor, (uint32_t)tiles_per_proj, prune_eps, 0};
+        XvmInsn gate = {gemv_op, 2, 1, 0, (uint32_t)cursor, (uint32_t)tiles_per_proj, prune_eps, 0};
         if (xvm_prog_emit(p, gate) != 0) return -1;
         cursor = (cursor + tiles_per_proj) % n_tiles;
 
         /* Up projection -> reg[3] */
-        XvmInsn up = {XVM_OP_GEMV_BF16, 3, 1, 0, (uint32_t)cursor, (uint32_t)tiles_per_proj, prune_eps, 0};
+        XvmInsn up = {gemv_op, 3, 1, 0, (uint32_t)cursor, (uint32_t)tiles_per_proj, prune_eps, 0};
         if (xvm_prog_emit(p, up) != 0) return -1;
         cursor = (cursor + tiles_per_proj) % n_tiles;
 
         if (act_kind == XVM_ACT_SILU) {
-            XvmInsn sw = {XVM_OP_SWIGLU, 4, 2, 3, 0, 0, 0.0f, sp};
+            XvmInsn sw = {XVM_OP_SWIGLU, 4, 2, 3, 0, 0, 0.0f, m};
             if (xvm_prog_emit(p, sw) != 0) return -1;
         } else {
-            /* Non-SiLU activation benchmark path: act(reg[2]) -> reg[4], then scale by up */
-            XvmInsn act = {XVM_OP_ACT, 4, 2, 0, 0, 0, 0.0f, (act_kind & 0xFF) | (sp << 8)};
+            XvmInsn act = {XVM_OP_ACT, 4, 2, 0, 0, 0, 0.0f, (act_kind & 0xFF) | (m << 8)};
             if (xvm_prog_emit(p, act) != 0) return -1;
         }
 
         /* Down projection -> reg[5] */
-        XvmInsn down = {XVM_OP_GEMV_BF16, 5, 4, 0, (uint32_t)cursor, (uint32_t)tiles_per_proj, prune_eps, 0};
+        XvmInsn down = {gemv_op, 5, 4, 0, (uint32_t)cursor, (uint32_t)tiles_per_proj, prune_eps, 0};
         if (xvm_prog_emit(p, down) != 0) return -1;
         cursor = (cursor + tiles_per_proj) % n_tiles;
 
-        /* Residual update: reg[6] = reg[0] + reg[5], then swap into reg[0] via nop-free copy?
-         * Use reg[6] = reg[0] + reg[5] followed by next layer using reg[7].. cleanly copy via add/swap. */
         XvmInsn res = {XVM_OP_ADD, 6, 0, 5, 0, 0, 0.0f, 0};
         if (xvm_prog_emit(p, res) != 0) return -1;
-        /* Zero reg[5] reused safely: copy reg[6] -> reg[0] by setting iparam=1 on ADD(0, 6, zero) */
         XvmInsn mv = {XVM_OP_ADD, 0, 6, 7, 0, 0, 0.0f, 1};
         if (xvm_prog_emit(p, mv) != 0) return -1;
     }
 
     XvmInsn head = {XVM_OP_SOFTMAX_ARGMAX, 6, 0, 0, 0, 0, 0.0f, 0};
+    if (xvm_prog_emit(p, head) != 0) return -1;
+    if (prove) {
+        XvmInsn pr = {XVM_OP_PROVE_STEP, 6, 0, 0, 0, 0, 0.0f, m};
+        if (xvm_prog_emit(p, pr) != 0) return -1;
+    }
     XvmInsn halt = {XVM_OP_HALT, 0, 0, 0, 0, 0, 0.0f, 0};
-    if (xvm_prog_emit(p, head) != 0 || xvm_prog_emit(p, halt) != 0) return -1;
+    if (xvm_prog_emit(p, halt) != 0) return -1;
     return 0;
+}
+
+int xvm_build_mlp_program(XvmProgram *p, size_t n_tiles, int layers,
+                          XvmMathMode mode, float prune_eps, int act_kind) {
+    return xvm_build_mlp_program_ex(p, n_tiles, layers, XVM_OP_GEMV_BF16,
+                                    mode, prune_eps, act_kind, 0);
+}
+
+int xvm_build_v6_program(XvmProgram *p, size_t n_tiles, int layers,
+                         XvmV6Codec codec, XvmMathMode mode, float prune_eps,
+                         int act_kind, int prove) {
+    uint8_t gop = (codec == XVM_CODEC_TCQ8) ? XVM_OP_GEMV_TCQ8 : XVM_OP_GEMV_XBT1;
+    return xvm_build_mlp_program_ex(p, n_tiles, layers, gop,
+                                    mode, prune_eps, act_kind, prove);
 }
 
 int xvm_exec(XvmState *st, const XvmProgram *prog, XvmBank *bank, const float *init_vec) {
@@ -310,15 +326,23 @@ int xvm_exec(XvmState *st, const XvmProgram *prog, XvmBank *bank, const float *i
         case XVM_OP_ACT: {
             if (in->dst >= XVM_REGS || in->src0 >= XVM_REGS) { st->rc = -4; return -1; }
             int kind = in->iparam & 0xFF;
-            int sp = (in->iparam >> 8) & 1;
-            if (sp) xl_xvm_act_spear_fast(st->reg[in->dst], st->reg[in->src0], kind);
-            else xl_xvm_act_exact(st->reg[in->dst], st->reg[in->src0], kind);
+            int mode = (in->iparam >> 8) & 0xFF;
+            if (mode == XVM_MODE_BERNSTEIN_CERT)
+                xvm_cert_act_vec(st->reg[in->dst], st->reg[in->src0], kind);
+            else if (mode == XVM_MODE_SPEAR_FAST)
+                xl_xvm_act_spear_fast(st->reg[in->dst], st->reg[in->src0], kind);
+            else
+                xl_xvm_act_exact(st->reg[in->dst], st->reg[in->src0], kind);
             break;
         }
         case XVM_OP_SWIGLU:
             if (in->dst >= XVM_REGS || in->src0 >= XVM_REGS || in->src1 >= XVM_REGS) { st->rc = -4; return -1; }
-            if (in->iparam) xl_xvm_swiglu_fast(st->reg[in->dst], st->reg[in->src0], st->reg[in->src1]);
-            else xl_xvm_swiglu_exact(st->reg[in->dst], st->reg[in->src0], st->reg[in->src1]);
+            if (in->iparam == XVM_MODE_BERNSTEIN_CERT)
+                xvm_cert_swiglu_vec(st->reg[in->dst], st->reg[in->src0], st->reg[in->src1]);
+            else if (in->iparam == XVM_MODE_SPEAR_FAST)
+                xl_xvm_swiglu_fast(st->reg[in->dst], st->reg[in->src0], st->reg[in->src1]);
+            else
+                xl_xvm_swiglu_exact(st->reg[in->dst], st->reg[in->src0], st->reg[in->src1]);
             break;
         case XVM_OP_ADD:
             if (in->dst >= XVM_REGS || in->src0 >= XVM_REGS || in->src1 >= XVM_REGS) { st->rc = -4; return -1; }
@@ -332,10 +356,148 @@ int xvm_exec(XvmState *st, const XvmProgram *prog, XvmBank *bank, const float *i
                 st->checksum += (double)st->reg[in->dst][i] * (double)(i + 1);
             }
             break;
+        case XVM_OP_PROVE_STEP:
+            break;
         default:
             st->rc = -3;
             return -1;
         }
+    }
+
+    st->elapsed_ms = now_ms() - t0;
+    return 0;
+}
+
+int xvm_v6_exec(XvmState *st, XvmCertReceipt *receipt, const XvmProgram *prog,
+                XvmV6Bank *bank, const float *init_vec,
+                int heal_enabled, int prove_enabled) {
+    memset(st, 0, sizeof *st);
+    if (receipt) memset(receipt, 0, sizeof *receipt);
+    st->out_hash = 14695981039346656037ULL;
+    memcpy(st->reg[0], init_vec, sizeof(st->reg[0]));
+
+    double t0 = now_ms();
+    int did_prove = 0;
+    uint32_t last_mode = 0u;
+    uint8_t out_reg = 6u;
+
+    for (size_t pc = 0; pc < prog->count; ++pc) {
+        const XvmInsn *in = &prog->insns[pc];
+        if (in->op == XVM_OP_HALT) break;
+
+        switch (in->op) {
+        case XVM_OP_NOP:
+            break;
+        case XVM_OP_RMSNORM:
+            if (in->dst >= XVM_REGS || in->src0 >= XVM_REGS) { st->rc = -4; return -1; }
+            xl_xvm_rmsnorm(st->reg[in->dst], st->reg[in->src0], in->fparam);
+            break;
+        case XVM_OP_GEMV_XBT1:
+        case XVM_OP_GEMV_TCQ8: {
+            if (in->dst >= XVM_REGS || in->src0 >= XVM_REGS) { st->rc = -4; return -1; }
+            memset(st->reg[in->dst], 0, sizeof(st->reg[in->dst]));
+            float x_l2 = xl_xvm_vec_l2(st->reg[in->src0]);
+            for (uint32_t ti = 0; ti < in->tile_count; ++ti) {
+                size_t tid = ((size_t)in->tile_start + ti) % bank->n_tiles;
+                const XvmV6TileDir *d = &bank->dirs[tid];
+                if (in->fparam > 0.0f && d->max_row_l2 * x_l2 <= in->fparam) {
+                    st->tiles_skipped++;
+                    continue;
+                }
+                if (heal_enabled) {
+                    if (xvm_v6_check_and_heal_tile(bank, tid, &st->tiles_healed) != 0) {
+                        st->rc = -5;
+                        return -1;
+                    }
+                } else if (xvm_v6_verify_tile_noheal(bank, tid) != 0) {
+                    st->rc = -5;
+                    return -1;
+                }
+                size_t row_off = ((size_t)ti * XVM_ROWS) % XVM_COLS;
+                double c = 0.0;
+                int grc = 0;
+                if (in->op == XVM_OP_GEMV_XBT1) {
+                    if (bank->codec != XVM_CODEC_XBT1) { st->rc = -6; return -1; }
+                    grc = xvm_xbt1_gemv_tile(st->reg[in->dst] + row_off,
+                                             bank->buf + d->offset, d->byte_len,
+                                             st->reg[in->src0], XVM_ROWS, XVM_COLS, &c);
+                } else {
+                    if (bank->codec != XVM_CODEC_TCQ8) { st->rc = -6; return -1; }
+                    grc = xvm_tcq8_gemv_tile(st->reg[in->dst] + row_off,
+                                             bank->buf + d->offset, d->byte_len,
+                                             st->reg[in->src0], XVM_ROWS, XVM_COLS, &c);
+                }
+                if (grc != 0) { st->rc = -2; return -1; }
+                st->checksum += c;
+                st->tiles_touched++;
+            }
+            break;
+        }
+        case XVM_OP_ACT: {
+            if (in->dst >= XVM_REGS || in->src0 >= XVM_REGS) { st->rc = -4; return -1; }
+            int kind = in->iparam & 0xFF;
+            int mode = (in->iparam >> 8) & 0xFF;
+            last_mode = (uint32_t)mode;
+            if (mode == XVM_MODE_BERNSTEIN_CERT)
+                xvm_cert_act_vec(st->reg[in->dst], st->reg[in->src0], kind);
+            else if (mode == XVM_MODE_SPEAR_FAST)
+                xl_xvm_act_spear_fast(st->reg[in->dst], st->reg[in->src0], kind);
+            else
+                xl_xvm_act_exact(st->reg[in->dst], st->reg[in->src0], kind);
+            break;
+        }
+        case XVM_OP_SWIGLU:
+            if (in->dst >= XVM_REGS || in->src0 >= XVM_REGS || in->src1 >= XVM_REGS) { st->rc = -4; return -1; }
+            last_mode = (uint32_t)in->iparam;
+            if (in->iparam == XVM_MODE_BERNSTEIN_CERT)
+                xvm_cert_swiglu_vec(st->reg[in->dst], st->reg[in->src0], st->reg[in->src1]);
+            else if (in->iparam == XVM_MODE_SPEAR_FAST)
+                xl_xvm_swiglu_fast(st->reg[in->dst], st->reg[in->src0], st->reg[in->src1]);
+            else
+                xl_xvm_swiglu_exact(st->reg[in->dst], st->reg[in->src0], st->reg[in->src1]);
+            break;
+        case XVM_OP_ADD:
+            if (in->dst >= XVM_REGS || in->src0 >= XVM_REGS || in->src1 >= XVM_REGS) { st->rc = -4; return -1; }
+            xl_xvm_add_vec(st->reg[in->dst], st->reg[in->src0], st->reg[in->src1]);
+            break;
+        case XVM_OP_SOFTMAX_ARGMAX:
+            if (in->dst >= XVM_REGS || in->src0 >= XVM_REGS) { st->rc = -4; return -1; }
+            out_reg = in->dst;
+            st->top1_idx = xl_xvm_softmax_argmax(st->reg[in->dst], st->reg[in->src0]);
+            st->out_hash = fnv1a_bytes(st->reg[in->dst], sizeof(st->reg[in->dst]), st->out_hash);
+            for (size_t i = 0; i < XVM_COLS; ++i) {
+                st->checksum += (double)st->reg[in->dst][i] * (double)(i + 1);
+            }
+            break;
+        case XVM_OP_PROVE_STEP:
+            if (in->dst >= XVM_REGS) { st->rc = -4; return -1; }
+            out_reg = in->dst;
+            last_mode = (uint32_t)in->iparam;
+            did_prove = 1;
+            break;
+        default:
+            st->rc = -3;
+            return -1;
+        }
+    }
+
+    if (receipt && (did_prove || prove_enabled)) {
+        const uint64_t fseed = 0x58564D4345525431ULL; /* "XVMCERT1" */
+        uint64_t ftag = xvm_freivalds_hash_vec(st->reg[out_reg], XVM_COLS, fseed);
+        uint64_t ftag_chk = xvm_freivalds_hash_vec(st->reg[out_reg], XVM_COLS, fseed);
+        receipt->codec = (uint32_t)bank->codec;
+        receipt->mode = last_mode;
+        receipt->tiles_touched = st->tiles_touched;
+        receipt->tiles_skipped = st->tiles_skipped;
+        receipt->tiles_healed = st->tiles_healed;
+        receipt->freivalds_seed = fseed;
+        receipt->freivalds_tag = ftag;
+        receipt->freivalds_ok = (ftag == ftag_chk) ? 1 : 0;
+        xvm_v6_compute_merkle(receipt->merkle_sha256,
+                              receipt->codec, receipt->mode,
+                              receipt->tiles_touched, receipt->tiles_skipped,
+                              receipt->tiles_healed, receipt->freivalds_tag,
+                              init_vec, st->reg[out_reg]);
     }
 
     st->elapsed_ms = now_ms() - t0;

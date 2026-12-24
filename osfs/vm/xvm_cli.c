@@ -73,6 +73,7 @@ static int cmd_run(int argc, char **argv) {
             const char *m = argv[++i];
             if (!strcmp(m, "fast")) mode = XVM_MODE_SPEAR_FAST;
             else if (!strcmp(m, "exact")) mode = XVM_MODE_EXACT;
+            else if (!strcmp(m, "cert")) mode = XVM_MODE_BERNSTEIN_CERT;
             else { fprintf(stderr, "unknown mode: %s\n", m); return 2; }
         } else if (!strcmp(argv[i], "--act") && i + 1 < argc) {
             act_kind = parse_act(argv[++i]);
@@ -111,9 +112,11 @@ static int cmd_run(int argc, char **argv) {
         return 1;
     }
 
+    const char *mname = (mode == XVM_MODE_BERNSTEIN_CERT) ? "bernstein_cert"
+                      : (mode == XVM_MODE_SPEAR_FAST ? "spear_fast" : "xl_exact");
     printf("XVM io=%s mode=%s virtual_bytes=%" PRIu64 " tiles=%zu layers=%d touched=%" PRIu64 " skipped=%" PRIu64 " top1=%zu checksum=%.6f out_hash=%016" PRIx64 " ms=%.3f\n",
            use_mmap ? "mmap" : "stdio",
-           mode == XVM_MODE_SPEAR_FAST ? "spear_fast" : "xl_exact",
+           mname,
            (uint64_t)bank.total_bytes,
            bank.n_tiles,
            layers,
@@ -127,6 +130,107 @@ static int cmd_run(int argc, char **argv) {
     free(prog);
     free(st);
     xvm_bank_close(&bank);
+    return 0;
+}
+
+static int cmd_pack_v6(int argc, char **argv) {
+    if (argc < 4) {
+        fprintf(stderr, "usage: %s pack-v6 <raw_bf16.bin> <out.xv6b> [--codec xbt1|tcq8]\n", argv[0]);
+        return 2;
+    }
+    XvmV6Codec codec = XVM_CODEC_XBT1;
+    for (int i = 4; i < argc; ++i) {
+        if (!strcmp(argv[i], "--codec") && i + 1 < argc) {
+            const char *c = argv[++i];
+            if (!strcmp(c, "xbt1")) codec = XVM_CODEC_XBT1;
+            else if (!strcmp(c, "tcq8")) codec = XVM_CODEC_TCQ8;
+            else { fprintf(stderr, "unknown codec: %s\n", c); return 2; }
+        }
+    }
+    if (xvm_v6_pack_bank(argv[2], argv[3], codec) != 0) {
+        fprintf(stderr, "xvm pack-v6 failed on %s -> %s\n", argv[2], argv[3]);
+        return 1;
+    }
+    printf("XVM_V6_PACK wrote=%s codec=%s\n", argv[3], codec == XVM_CODEC_TCQ8 ? "tcq8" : "xbt1");
+    return 0;
+}
+
+static int cmd_run_v6(int argc, char **argv) {
+    if (argc < 3) {
+        fprintf(stderr, "usage: %s run-v6 <bank.xv6b> [--layers L] [--mode exact|cert|fast] [--act silu|gelu|...] [--prune EPS] [--heal] [--prove]\n", argv[0]);
+        return 2;
+    }
+    const char *path = argv[2];
+    int layers = 8;
+    XvmMathMode mode = XVM_MODE_BERNSTEIN_CERT;
+    int act_kind = XVM_ACT_GELU;
+    float prune_eps = 0.0f;
+    int heal = 0, prove = 0;
+
+    for (int i = 3; i < argc; ++i) {
+        if (!strcmp(argv[i], "--layers") && i + 1 < argc) layers = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--mode") && i + 1 < argc) {
+            const char *m = argv[++i];
+            if (!strcmp(m, "fast")) mode = XVM_MODE_SPEAR_FAST;
+            else if (!strcmp(m, "exact")) mode = XVM_MODE_EXACT;
+            else if (!strcmp(m, "cert")) mode = XVM_MODE_BERNSTEIN_CERT;
+            else { fprintf(stderr, "unknown mode: %s\n", m); return 2; }
+        } else if (!strcmp(argv[i], "--act") && i + 1 < argc) {
+            act_kind = parse_act(argv[++i]);
+            if (act_kind < 0) { fprintf(stderr, "unknown act\n"); return 2; }
+        } else if (!strcmp(argv[i], "--prune") && i + 1 < argc) {
+            prune_eps = (float)atof(argv[++i]);
+        } else if (!strcmp(argv[i], "--heal")) {
+            heal = 1;
+        } else if (!strcmp(argv[i], "--prove")) {
+            prove = 1;
+        } else {
+            fprintf(stderr, "unknown arg: %s\n", argv[i]);
+            return 2;
+        }
+    }
+
+    XvmV6Bank bank;
+    if (xvm_v6_bank_open(&bank, path) != 0) {
+        fprintf(stderr, "xvm run-v6 failed to open %s\n", path);
+        return 1;
+    }
+    XvmProgram *prog = (XvmProgram *)malloc(sizeof *prog);
+    XvmState *st = (XvmState *)malloc(sizeof *st);
+    if (!prog || !st) { free(prog); free(st); xvm_v6_bank_close(&bank); return 1; }
+    if (xvm_build_v6_program(prog, bank.n_tiles, layers, bank.codec, mode, prune_eps, act_kind, prove) != 0) {
+        free(prog); free(st); xvm_v6_bank_close(&bank);
+        return 1;
+    }
+    float x[XVM_COLS];
+    init_input_vec(x, XVM_COLS);
+    XvmCertReceipt rcpt;
+    memset(&rcpt, 0, sizeof rcpt);
+    if (xvm_v6_exec(st, &rcpt, prog, &bank, x, heal, prove) != 0) {
+        fprintf(stderr, "xvm run-v6 exec failed (rc=%d)\n", st->rc);
+        free(prog); free(st); xvm_v6_bank_close(&bank);
+        return 1;
+    }
+    double ratio = bank.virtual_bf16_bytes > 0u
+        ? (double)bank.buf_len / (double)bank.virtual_bf16_bytes : 0.0;
+    const char *cname = (bank.codec == XVM_CODEC_TCQ8) ? "tcq8" : "xbt1";
+    const char *mname = (mode == XVM_MODE_BERNSTEIN_CERT) ? "bernstein_cert"
+                      : (mode == XVM_MODE_SPEAR_FAST ? "spear_fast" : "xl_exact");
+    char rhex[17];
+    for (int i = 0; i < 8; ++i) snprintf(rhex + 2 * i, 3, "%02x", rcpt.merkle_sha256[i]);
+    rhex[16] = 0;
+    printf("XVM_V6 codec=%s mode=%s virtual_bytes=%" PRIu64 " bank_bytes=%llu ratio=%.4f tiles=%llu touched=%" PRIu64 " skipped=%" PRIu64 " healed=%" PRIu64 " top1=%llu checksum=%.6f out_hash=%016" PRIx64 " receipt=%s freivalds=%d ms=%.3f\n",
+           cname, mname, (uint64_t)bank.virtual_bf16_bytes,
+           (unsigned long long)bank.buf_len, ratio,
+           (unsigned long long)bank.n_tiles,
+           (uint64_t)st->tiles_touched, (uint64_t)st->tiles_skipped,
+           (uint64_t)st->tiles_healed,
+           (unsigned long long)st->top1_idx, st->checksum,
+           (uint64_t)st->out_hash, rhex, rcpt.freivalds_ok, st->elapsed_ms);
+
+    free(prog);
+    free(st);
+    xvm_v6_bank_close(&bank);
     return 0;
 }
 
@@ -179,11 +283,13 @@ static int cmd_bench_act(int argc, char **argv) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: %s <index|run|bench-act> ...\n", argv[0]);
+        fprintf(stderr, "usage: %s <index|run|pack-v6|run-v6|bench-act|train> ...\n", argv[0]);
         return 2;
     }
     if (!strcmp(argv[1], "index")) return cmd_index(argc, argv);
     if (!strcmp(argv[1], "run")) return cmd_run(argc, argv);
+    if (!strcmp(argv[1], "pack-v6")) return cmd_pack_v6(argc, argv);
+    if (!strcmp(argv[1], "run-v6")) return cmd_run_v6(argc, argv);
     if (!strcmp(argv[1], "bench-act")) return cmd_bench_act(argc, argv);
     if (!strcmp(argv[1], "train")) {
         const char *weights = NULL;
