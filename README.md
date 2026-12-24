@@ -149,6 +149,18 @@ Full verbatim GitHub Actions outputs (Linux & Windows runners) are snapshotted i
 
 ---
 
+## DGX Spark CUDA (`GB10 sm_121`, `cuda/xvm_v6_dgx_spark.cu`)
+
+Zero-dependency CUDA C++17 suite using `cudaMallocManaged` unified Grace↔Blackwell memory (`XBT1` zero-unpack fused GEMV, `TCQ8` `2.375 bpp` direct trellis GEMV w/ `uint4` loads, Lean 4 Bernstein activations, GPU dual-CRC `Lazarus-ECC` scan + unified-memory GF(2) 1..4 B burst heal, and portable Freivalds `F_{2^61-1}` tag):
+
+```bash
+git pull && bash cuda/dgx_spark_bench.sh
+```
+
+CI compiles with real `nvcc` (`nvidia/cuda:12.4.0-devel-ubuntu22.04`) across `sm_80`, `sm_90`, and forward-compatible PTX `compute_90` (`.github/workflows/cuda-compile.yml`).
+
+---
+
 ## License
 
 Released under the **[MIT License](LICENSE)** · Part of **[`bahira/xeno`](https://github.com/bahira/xeno)** · Support via **[Ko-fi (`ko-fi.com/bahira`)](https://ko-fi.com/bahira)**.
