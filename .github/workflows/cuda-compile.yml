@@ -21,12 +21,13 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - name: Compile xvm_v6_dgx_spark.cu with nvcc (sm_80 / sm_90 / PTX compute_90)
+      - name: Compile xvm_v6_dgx_spark.cu with nvcc (sm_75 / sm_80 / sm_90 / PTX compute_90)
         run: |
           docker run --rm -v "$PWD:/w" -w /w nvidia/cuda:12.4.0-devel-ubuntu22.04 bash -c "
             set -e
             nvcc --version
             nvcc -O3 -std=c++17 \
+              -gencode arch=compute_75,code=sm_75 \
               -gencode arch=compute_80,code=sm_80 \
               -gencode arch=compute_90,code=sm_90 \
               -gencode arch=compute_90,code=compute_90 \

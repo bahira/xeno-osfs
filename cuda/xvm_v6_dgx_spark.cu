@@ -145,8 +145,8 @@ static int g_laz_ready = 0;
 
 __constant__ uint32_t d_crcc_tab[256];
 __constant__ uint32_t d_crci_tab[256];
-__constant__ float d_tcq8_vals[8][256][4];
-__constant__ uint8_t d_tcq8_next[8][256];
+static float4 *g_tcq8_vals_d = nullptr;
+static uint8_t *g_tcq8_next_d = nullptr;
 
 static uint32_t gf2_step0(uint32_t s, uint32_t poly) {
     for (int k = 0; k < 8; ++k) s = (s >> 1) ^ (poly & (0u - (s & 1u)));
@@ -340,6 +340,8 @@ static int g_tcq8_ready = 0;
 
 static void tcq8_init(void) {
     if (g_tcq8_ready) return;
+    CUDA_CHECK(cudaMallocManaged(&g_tcq8_vals_d, 2048u * sizeof(float4)));
+    CUDA_CHECK(cudaMallocManaged(&g_tcq8_next_d, 2048u * sizeof(uint8_t)));
     for (int s0 = 0; s0 < 8; ++s0) {
         for (int b = 0; b < 256; ++b) {
             int s = s0;
@@ -350,10 +352,16 @@ static void tcq8_init(void) {
                 s = ((s << 1) | (u & 1)) & 7;
             }
             g_tcq8_next_h[s0][b] = (uint8_t)s;
+            int idx = (s0 << 8) | b;
+            g_tcq8_vals_d[idx] = make_float4(
+                g_tcq8_vals_h[s0][b][0],
+                g_tcq8_vals_h[s0][b][1],
+                g_tcq8_vals_h[s0][b][2],
+                g_tcq8_vals_h[s0][b][3]
+            );
+            g_tcq8_next_d[idx] = (uint8_t)s;
         }
     }
-    CUDA_CHECK(cudaMemcpyToSymbol(d_tcq8_vals, g_tcq8_vals_h, sizeof(g_tcq8_vals_h)));
-    CUDA_CHECK(cudaMemcpyToSymbol(d_tcq8_next, g_tcq8_next_h, sizeof(g_tcq8_next_h)));
     g_tcq8_ready = 1;
 }
 
@@ -472,7 +480,8 @@ __device__ static uint32_t d_exc_lb(const uint8_t *exc, uint32_t n_exc, uint32_t
     return lo;
 }
 
-/* B1: Zero-unpack fused XBT1 CUDA GEMV (1 warp/row, LUT16 in __shared__, 0 B unpacked VRAM). */
+/* B1: Zero-unpack fused XBT1 CUDA GEMV (1 warp/row, pre-shifted LUT16 in __shared__,
+ * alignment-safe 4-element coalesced uint32/uint16/float4 loads, lane-0 exception search). */
 __global__ void k_xbt1_gemv(float *__restrict__ out,
                             const uint8_t *__restrict__ sm,
                             const uint8_t *__restrict__ nib,
@@ -481,8 +490,8 @@ __global__ void k_xbt1_gemv(float *__restrict__ out,
                             uint32_t n_exc,
                             const float *__restrict__ x,
                             int rows, int cols) {
-    __shared__ uint8_t s_lut[16];
-    if (threadIdx.x < 16) s_lut[threadIdx.x] = lut_g[threadIdx.x];
+    __shared__ uint32_t s_lut32[16];
+    if (threadIdx.x < 16) s_lut32[threadIdx.x] = ((uint32_t)lut_g[threadIdx.x]) << 23;
     __syncthreads();
 
     int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
@@ -491,20 +500,56 @@ __global__ void k_xbt1_gemv(float *__restrict__ out,
 
     size_t base = (size_t)row * (size_t)cols;
     float acc = 0.0f;
-    for (int c = lane; c < cols; c += 32) {
-        size_t idx = base + (size_t)c;
-        uint8_t s = sm[idx];
-        uint8_t slot = ((idx & 1u) == 0u) ? (nib[idx >> 1] & 0x0Fu) : ((nib[idx >> 1] >> 4) & 0x0Fu);
-        if (slot != 15u) {
-            uint32_t bits = (((uint32_t)(s & 0x80u)) << 24) |
-                            (((uint32_t)s_lut[slot]) << 23) |
-                            (((uint32_t)(s & 0x7Fu)) << 16);
-            acc += u32_to_f32(bits) * x[c];
+
+    const uint8_t *sm_row = sm + base;
+    const uint8_t *nib_row = nib + (base >> 1);
+    const bool vec4_ok = ((cols & 3) == 0) &&
+                         ((base & 1u) == 0u) &&
+                         ((((uintptr_t)sm_row) & 3u) == 0u) &&
+                         ((((uintptr_t)nib_row) & 1u) == 0u) &&
+                         ((((uintptr_t)x) & 15u) == 0u);
+
+    if (vec4_ok) {
+        const uint32_t *sm4_ptr = reinterpret_cast<const uint32_t *>(sm_row);
+        const uint16_t *nib4_ptr = reinterpret_cast<const uint16_t *>(nib_row);
+        const float4 *x4_ptr = reinterpret_cast<const float4 *>(x);
+        int n_groups = cols >> 2;
+        for (int g = lane; g < n_groups; g += 32) {
+            uint32_t sm4 = sm4_ptr[g];
+            uint32_t nib4 = (uint32_t)nib4_ptr[g];
+            float4 xv = x4_ptr[g];
+            float xs[4] = {xv.x, xv.y, xv.z, xv.w};
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                uint32_t s = (sm4 >> (8 * k)) & 0xFFu;
+                uint32_t slot = (nib4 >> (4 * k)) & 0x0Fu;
+                float w = (slot != 15u)
+                    ? u32_to_f32(((s & 0x80u) << 24) | s_lut32[slot] | ((s & 0x7Fu) << 16))
+                    : 0.0f;
+                acc = fmaf(w, xs[k], acc);
+            }
+        }
+    } else {
+        for (int c = lane; c < cols; c += 32) {
+            size_t idx = base + (size_t)c;
+            uint8_t s = sm[idx];
+            uint8_t slot = ((idx & 1u) == 0u) ? (nib[idx >> 1] & 0x0Fu) : ((nib[idx >> 1] >> 4) & 0x0Fu);
+            if (slot != 15u) {
+                uint32_t bits = (((uint32_t)(s & 0x80u)) << 24) |
+                                s_lut32[slot] |
+                                (((uint32_t)(s & 0x7Fu)) << 16);
+                acc = fmaf(u32_to_f32(bits), x[c], acc);
+            }
         }
     }
     if (n_exc > 0u) {
-        uint32_t e0 = d_exc_lb(exc, n_exc, (uint32_t)base);
-        uint32_t e1 = d_exc_lb(exc, n_exc, (uint32_t)(base + (size_t)cols));
+        uint32_t e0 = 0u, e1 = 0u;
+        if (lane == 0) {
+            e0 = d_exc_lb(exc, n_exc, (uint32_t)base);
+            e1 = d_exc_lb(exc, n_exc, (uint32_t)(base + (size_t)cols));
+        }
+        e0 = __shfl_sync(0xFFFFFFFFu, e0, 0);
+        e1 = __shfl_sync(0xFFFFFFFFu, e1, 0);
         for (uint32_t k = e0 + (uint32_t)lane; k < e1; k += 32u) {
             uint32_t idx = d_rd32_le(exc + (size_t)k * 5u);
             uint8_t exp = exc[(size_t)k * 5u + 4u];
@@ -512,18 +557,21 @@ __global__ void k_xbt1_gemv(float *__restrict__ out,
             uint32_t bits = (((uint32_t)(s & 0x80u)) << 24) |
                             (((uint32_t)exp) << 23) |
                             (((uint32_t)(s & 0x7Fu)) << 16);
-            acc += u32_to_f32(bits) * x[idx - (uint32_t)base];
+            acc = fmaf(u32_to_f32(bits), x[idx - (uint32_t)base], acc);
         }
     }
     for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
     if (lane == 0) out[row] = acc;
 }
 
-/* B5: Direct TCQ8 trellis CUDA GEMV (1 warp/row, 128-bit uint4 block loads, 0 B unpacked VRAM). */
+/* B5: Direct TCQ8 trellis CUDA GEMV (1 warp/row, uint4 block loads, L1-cached __ldg float4 LUTs
+ * eliminating 32-way __constant__ bank serialization). */
 __global__ void k_tcq8_gemv(float *__restrict__ out,
                             const uint8_t *__restrict__ sym,
                             const uint8_t *__restrict__ init_st,
                             const uint16_t *__restrict__ scales,
+                            const float4 *__restrict__ tcq_vals,
+                            const uint8_t *__restrict__ tcq_next,
                             const float *__restrict__ xh,
                             int rows, int cols) {
     int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
@@ -538,7 +586,7 @@ __global__ void k_tcq8_gemv(float *__restrict__ out,
         int s = init_st[bi] & 7;
         uint4 pack = *reinterpret_cast<const uint4 *>(sym + bi * 16u);
         uint32_t words[4] = {pack.x, pack.y, pack.z, pack.w};
-        const float *xb = xh + (size_t)b * 64u;
+        const float4 *xb4 = reinterpret_cast<const float4 *>(xh + (size_t)b * 64u);
         float bacc = 0.0f;
         #pragma unroll
         for (int wi = 0; wi < 4; ++wi) {
@@ -546,15 +594,17 @@ __global__ void k_tcq8_gemv(float *__restrict__ out,
             #pragma unroll
             for (int bi_byte = 0; bi_byte < 4; ++bi_byte) {
                 uint8_t byte = (uint8_t)((w >> (8 * bi_byte)) & 0xFFu);
-                int base_k = wi * 16 + bi_byte * 4;
-                bacc += d_tcq8_vals[s][byte][0] * xb[base_k + 0]
-                      + d_tcq8_vals[s][byte][1] * xb[base_k + 1]
-                      + d_tcq8_vals[s][byte][2] * xb[base_k + 2]
-                      + d_tcq8_vals[s][byte][3] * xb[base_k + 3];
-                s = (int)d_tcq8_next[s][byte];
+                int lidx = (s << 8) | (int)byte;
+                float4 tv = __ldg(&tcq_vals[lidx]);
+                float4 xv = xb4[wi * 4 + bi_byte];
+                bacc = fmaf(tv.x, xv.x, bacc);
+                bacc = fmaf(tv.y, xv.y, bacc);
+                bacc = fmaf(tv.z, xv.z, bacc);
+                bacc = fmaf(tv.w, xv.w, bacc);
+                s = (int)__ldg(&tcq_next[lidx]);
             }
         }
-        acc += sc * bacc;
+        acc = fmaf(sc, bacc, acc);
     }
     for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
     if (lane == 0) out[row] = acc;
@@ -660,7 +710,7 @@ static void run_shape(int rows, int cols, int iters, int verify_all) {
     /* Warmup + parity */
     k_bf16_gemv_ref<<<grid, tpb>>>(y_ref, w_bf16, x, rows, cols);
     k_xbt1_gemv<<<grid, tpb>>>(y_xbt, sm, nib, exc, lut, n_exc, x, rows, cols);
-    k_tcq8_gemv<<<grid, tpb>>>(y_tcq, tcq_sym, tcq_st, tcq_sc, xh, rows, cols);
+    k_tcq8_gemv<<<grid, tpb>>>(y_tcq, tcq_sym, tcq_st, tcq_sc, g_tcq8_vals_d, g_tcq8_next_d, xh, rows, cols);
     CUDA_CHECK(cudaDeviceSynchronize());
 
     double max_err = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
@@ -693,7 +743,7 @@ static void run_shape(int rows, int cols, int iters, int verify_all) {
     ms_xbt1 /= (float)iters;
 
     CUDA_CHECK(cudaEventRecord(ev0));
-    for (int i = 0; i < iters; ++i) k_tcq8_gemv<<<grid, tpb>>>(y_tcq, tcq_sym, tcq_st, tcq_sc, xh, rows, cols);
+    for (int i = 0; i < iters; ++i) k_tcq8_gemv<<<grid, tpb>>>(y_tcq, tcq_sym, tcq_st, tcq_sc, g_tcq8_vals_d, g_tcq8_next_d, xh, rows, cols);
     CUDA_CHECK(cudaEventRecord(ev1));
     CUDA_CHECK(cudaEventSynchronize(ev1));
     CUDA_CHECK(cudaEventElapsedTime(&ms_tcq8, ev0, ev1));
@@ -818,6 +868,8 @@ int main(void) {
     run_shape(1024, 1024, 100, 1);
     run_shape(4096, 4096, 200, 0);
     run_shape(8192, 8192, 100, 0);
+    CUDA_CHECK(cudaFree(g_tcq8_vals_d));
+    CUDA_CHECK(cudaFree(g_tcq8_next_d));
     printf("XVM-V6-DGX-SPARK: ALL CHECKS PASS\n");
     return 0;
 }
