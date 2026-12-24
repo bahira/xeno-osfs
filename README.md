@@ -164,3 +164,15 @@ CI compiles with real `nvcc` (`nvidia/cuda:12.4.0-devel-ubuntu22.04`) across `sm
 ## License
 
 Released under the **[MIT License](LICENSE)** · Part of **[`bahira/xeno`](https://github.com/bahira/xeno)** · Support via **[Ko-fi (`ko-fi.com/bahira`)](https://ko-fi.com/bahira)**.
+
+### Re-measured on DGX Spark GB10 (aarch64, `sm_121`, CUDA 13.0.88, 2026-12-24)
+
+`PATH=/usr/local/cuda-13.0/bin:$PATH bash cuda/dgx_spark_bench.sh` (updated vectorized kernels):
+- 1024²: BF16 340.1 GB/s | XBT1 208.2 eff-GB/s (0.61x, err 5.96e-08) | TCQ8 204.4 eff-GB/s (0.60x, cos 0.9501)
+- 4096²: XBT1 199.8 eff-GB/s (**1.26x** BF16) | TCQ8 425.8 eff-GB/s (**2.68x**, cos 0.9482)
+- 8192²: XBT1 209.4 eff-GB/s (**1.29x**) | TCQ8 432.9 eff-GB/s (**2.66x**, cos 0.9466)
+- B9 Lean4 Bernstein GPU==CPU exact; B4 Lazarus 1.4 GB/s (3/3 healed); B6 Freivalds EXACT.
+- `XVM-V6-DGX-SPARK: ALL CHECKS PASS`.
+
+`bash tests/osfs_lazy_test.sh` on aarch64 (libxenofs.so built with gcc): **28 ✅ / 0 ❌**
+(LD_PRELOAD lazy mmap bit-exact, XNF2 shift 0/1, XN2G, corrupt chunk EIO/SIGBUS, XENO-PTE 12.1x).
