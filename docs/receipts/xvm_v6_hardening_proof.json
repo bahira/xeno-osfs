@@ -1,0 +1,11 @@
+{
+  "suite": "xeno-osfs-xvm-v6-hardening",
+  "status": "PASS",
+  "streaming_prefix_checks": 1649,
+  "adversarial_rejections": 13,
+  "torn_write_rejections": 8,
+  "lazarus_burst_heals": 4,
+  "five_byte_rejected": true,
+  "wrap_alloc_enabled": true,
+  "hot_path_heap_allocs": 0
+}

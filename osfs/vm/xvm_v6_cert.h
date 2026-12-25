@@ -30,6 +30,9 @@ extern "C" {
 #define XVM_V6_VERSION      1u
 #define XVM_V6_PAGE_BYTES   4096u
 #define XVM_XBT1_HDR_BYTES  36u
+#define XVM_V6_HDR_BYTES    32u
+#define XVM_V6_MAX_TILES    (1u << 20)
+#define XVM_V6_MAX_PAGES    (1u << 24)
 
 #define XVM_LEAN4_GELU_POLY_SHA256 \
     "ecc0042c853887a2e6eeeca5565218a3f76b3eaf70e32b98851104752c0bd1a4"
@@ -917,11 +920,107 @@ static inline int xvm_v6_pack_bank(const char *raw_bf16_path, const char *out_xv
     return rc;
 }
 
+typedef enum {
+    XVM_INSPECT_OK = 0,
+    XVM_INSPECT_NEED_MORE_BYTES = 1,
+    XVM_INSPECT_BAD_MAGIC = -1,
+    XVM_INSPECT_BAD_HEADER = -2,
+    XVM_INSPECT_LIMIT_EXCEEDED = -3,
+    XVM_INSPECT_OVERFLOW = -4,
+    XVM_INSPECT_BAD_TILE = -5,
+    XVM_INSPECT_TRUNCATED = -6
+} XvmV6InspectStatus;
+
+typedef struct {
+    uint32_t codec;
+    uint32_t n_tiles;
+    uint32_t total_pages;
+    uint64_t virtual_bf16_bytes;
+    uint64_t header_table_bytes;
+    uint64_t expected_min_file_bytes;
+    uint64_t needed_bytes;
+} XvmV6InspectInfo;
+
+static inline XvmV6InspectStatus xvm_v6_inspect_prefix(
+    const uint8_t *buf,
+    size_t buf_len,
+    uint64_t file_size,
+    XvmV6InspectInfo *out
+) {
+    if (out) memset(out, 0, sizeof *out);
+    if (!buf) return XVM_INSPECT_BAD_HEADER;
+    if (buf_len < XVM_V6_HDR_BYTES) {
+        if (out) out->needed_bytes = XVM_V6_HDR_BYTES;
+        return XVM_INSPECT_NEED_MORE_BYTES;
+    }
+    if (memcmp(buf, XVM_V6_MAGIC, 4) != 0) return XVM_INSPECT_BAD_MAGIC;
+    uint32_t version = xvm_v6_rd32(buf + 4);
+    uint32_t codec = xvm_v6_rd32(buf + 8);
+    uint32_t n_tiles = xvm_v6_rd32(buf + 12);
+    uint32_t total_pages = xvm_v6_rd32(buf + 16);
+    uint32_t page_bytes = xvm_v6_rd32(buf + 20);
+    uint64_t virtual_bf16_bytes = xvm_v6_rd64(buf + 24);
+    if (version != XVM_V6_VERSION ||
+        (codec != XVM_CODEC_XBT1 && codec != XVM_CODEC_TCQ8) ||
+        n_tiles == 0u || page_bytes != XVM_V6_PAGE_BYTES) {
+        return XVM_INSPECT_BAD_HEADER;
+    }
+    if (n_tiles > XVM_V6_MAX_TILES || total_pages > XVM_V6_MAX_PAGES) {
+        return XVM_INSPECT_LIMIT_EXCEEDED;
+    }
+    uint64_t dir_sz = (uint64_t)sizeof(XvmV6TileDir);
+    uint64_t pg_sz = (uint64_t)sizeof(XvmPageCrc);
+    if ((uint64_t)n_tiles > (UINT64_MAX - XVM_V6_HDR_BYTES) / dir_sz) {
+        return XVM_INSPECT_OVERFLOW;
+    }
+    uint64_t dirs_bytes = (uint64_t)n_tiles * dir_sz;
+    uint64_t after_dirs = XVM_V6_HDR_BYTES + dirs_bytes;
+    if ((uint64_t)total_pages > (UINT64_MAX - after_dirs) / pg_sz) {
+        return XVM_INSPECT_OVERFLOW;
+    }
+    uint64_t pages_bytes = (uint64_t)total_pages * pg_sz;
+    uint64_t header_table_bytes = after_dirs + pages_bytes;
+    if (out) {
+        out->codec = codec;
+        out->n_tiles = n_tiles;
+        out->total_pages = total_pages;
+        out->virtual_bf16_bytes = virtual_bf16_bytes;
+        out->header_table_bytes = header_table_bytes;
+    }
+    if ((uint64_t)buf_len < header_table_bytes) {
+        if (out) out->needed_bytes = header_table_bytes;
+        return XVM_INSPECT_NEED_MORE_BYTES;
+    }
+    uint64_t prev_end = 0u;
+    uint64_t max_end = 0u;
+    for (uint32_t i = 0u; i < n_tiles; ++i) {
+        XvmV6TileDir d;
+        memcpy(&d, buf + XVM_V6_HDR_BYTES + (size_t)i * sizeof(XvmV6TileDir), sizeof d);
+        if (d.byte_len == 0u) return XVM_INSPECT_BAD_TILE;
+        uint32_t expected_pages = ((d.byte_len - 1u) / XVM_V6_PAGE_BYTES) + 1u;
+        if (d.n_pages != expected_pages) return XVM_INSPECT_BAD_TILE;
+        if ((uint64_t)d.page_meta_offset > (uint64_t)total_pages ||
+            (uint64_t)d.n_pages > (uint64_t)total_pages - (uint64_t)d.page_meta_offset) {
+            return XVM_INSPECT_BAD_TILE;
+        }
+        if (d.offset < prev_end) return XVM_INSPECT_BAD_TILE;
+        if ((uint64_t)d.byte_len > UINT64_MAX - d.offset) return XVM_INSPECT_OVERFLOW;
+        uint64_t tile_end = d.offset + (uint64_t)d.byte_len;
+        prev_end = tile_end;
+        if (tile_end > max_end) max_end = tile_end;
+    }
+    if (max_end > UINT64_MAX - header_table_bytes) return XVM_INSPECT_OVERFLOW;
+    uint64_t expected_min = header_table_bytes + max_end;
+    if (out) out->expected_min_file_bytes = expected_min;
+    if (file_size > 0u && file_size < expected_min) return XVM_INSPECT_TRUNCATED;
+    return XVM_INSPECT_OK;
+}
+
 static inline int xvm_v6_bank_open(XvmV6Bank *b, const char *xv6b_path) {
     memset(b, 0, sizeof *b);
     FILE *f = fopen(xv6b_path, "rb");
     if (!f) return -1;
-    uint8_t hdr[32];
+    uint8_t hdr[XVM_V6_HDR_BYTES];
     if (fread(hdr, 1, sizeof hdr, f) != sizeof hdr) { fclose(f); return -1; }
     if (memcmp(hdr, XVM_V6_MAGIC, 4) != 0 || xvm_v6_rd32(hdr + 4) != XVM_V6_VERSION) {
         fclose(f); return -2;
@@ -932,6 +1031,9 @@ static inline int xvm_v6_bank_open(XvmV6Bank *b, const char *xv6b_path) {
     uint32_t page_bytes = xvm_v6_rd32(hdr + 20);
     if ((codec != XVM_CODEC_XBT1 && codec != XVM_CODEC_TCQ8) ||
         n_tiles == 0u || page_bytes != XVM_V6_PAGE_BYTES) {
+        fclose(f); return -2;
+    }
+    if (n_tiles > XVM_V6_MAX_TILES || total_pages > XVM_V6_MAX_PAGES) {
         fclose(f); return -2;
     }
     b->codec = (XvmV6Codec)codec;
@@ -955,6 +1057,23 @@ static inline int xvm_v6_bank_open(XvmV6Bank *b, const char *xv6b_path) {
         fclose(f); free(b->dirs); free(b->pages); memset(b, 0, sizeof *b); return -4;
     }
     b->buf_len = (size_t)(end - cur);
+    uint64_t prev_end = 0u;
+    for (size_t i = 0u; i < b->n_tiles; ++i) {
+        const XvmV6TileDir *d = &b->dirs[i];
+        if (d->byte_len == 0u) {
+            fclose(f); free(b->dirs); free(b->pages); memset(b, 0, sizeof *b); return -4;
+        }
+        uint32_t expected_pages = ((d->byte_len - 1u) / XVM_V6_PAGE_BYTES) + 1u;
+        if (d->n_pages != expected_pages ||
+            d->offset < prev_end ||
+            d->offset > (uint64_t)b->buf_len ||
+            (uint64_t)d->byte_len > (uint64_t)b->buf_len - d->offset ||
+            (uint64_t)d->page_meta_offset > (uint64_t)b->total_pages ||
+            (uint64_t)d->n_pages > (uint64_t)b->total_pages - (uint64_t)d->page_meta_offset) {
+            fclose(f); free(b->dirs); free(b->pages); memset(b, 0, sizeof *b); return -4;
+        }
+        prev_end = d->offset + (uint64_t)d->byte_len;
+    }
     b->buf = (uint8_t *)malloc(b->buf_len);
     if (!b->buf || fread(b->buf, 1, b->buf_len, f) != b->buf_len) {
         fclose(f); free(b->buf); free(b->dirs); free(b->pages); memset(b, 0, sizeof *b); return -5;
@@ -972,10 +1091,15 @@ static inline void xvm_v6_bank_close(XvmV6Bank *b) {
 }
 
 static inline int xvm_v6_check_and_heal_tile(XvmV6Bank *b, size_t tid, uint64_t *healed_cnt) {
+    if (!b || tid >= b->n_tiles || !b->dirs || !b->pages || !b->buf) return -1;
     const XvmV6TileDir *d = &b->dirs[tid];
-    if (d->offset + d->byte_len > b->buf_len) return -1;
-    if ((size_t)d->page_meta_offset + d->n_pages > b->total_pages) return -1;
-    uint8_t *base = b->buf + d->offset;
+    if (d->byte_len == 0u) return -1;
+    uint32_t expected_pages = ((d->byte_len - 1u) / XVM_V6_PAGE_BYTES) + 1u;
+    if (d->n_pages != expected_pages) return -1;
+    if (d->offset > (uint64_t)b->buf_len || (uint64_t)d->byte_len > (uint64_t)b->buf_len - d->offset) return -1;
+    if ((size_t)d->page_meta_offset > b->total_pages ||
+        (size_t)d->n_pages > b->total_pages - (size_t)d->page_meta_offset) return -1;
+    uint8_t *base = b->buf + (size_t)d->offset;
     for (uint32_t p = 0u; p < d->n_pages; ++p) {
         size_t po = (size_t)p * XVM_V6_PAGE_BYTES;
         size_t plen = (size_t)d->byte_len - po;
@@ -989,10 +1113,15 @@ static inline int xvm_v6_check_and_heal_tile(XvmV6Bank *b, size_t tid, uint64_t 
 }
 
 static inline int xvm_v6_verify_tile_noheal(const XvmV6Bank *b, size_t tid) {
+    if (!b || tid >= b->n_tiles || !b->dirs || !b->pages || !b->buf) return -1;
     const XvmV6TileDir *d = &b->dirs[tid];
-    if (d->offset + d->byte_len > b->buf_len) return -1;
-    if ((size_t)d->page_meta_offset + d->n_pages > b->total_pages) return -1;
-    const uint8_t *base = b->buf + d->offset;
+    if (d->byte_len == 0u) return -1;
+    uint32_t expected_pages = ((d->byte_len - 1u) / XVM_V6_PAGE_BYTES) + 1u;
+    if (d->n_pages != expected_pages) return -1;
+    if (d->offset > (uint64_t)b->buf_len || (uint64_t)d->byte_len > (uint64_t)b->buf_len - d->offset) return -1;
+    if ((size_t)d->page_meta_offset > b->total_pages ||
+        (size_t)d->n_pages > b->total_pages - (size_t)d->page_meta_offset) return -1;
+    const uint8_t *base = b->buf + (size_t)d->offset;
     for (uint32_t p = 0u; p < d->n_pages; ++p) {
         size_t po = (size_t)p * XVM_V6_PAGE_BYTES;
         size_t plen = (size_t)d->byte_len - po;

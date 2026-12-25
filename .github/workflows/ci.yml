@@ -24,12 +24,18 @@ jobs:
         run: bash tests/osfs_xl_test.sh
       - name: XVM (XENO Virtual Tensor Machine + SPEAR fast-slots + bound pruning + v6/CERT)
         run: bash tests/osfs_vm_test.sh
-      - name: XVM v6 + XVM-CERT ASan/UBSan
+      - name: XVM v6 + XVM-CERT ASan/UBSan + hardening zero-alloc
         run: |
           TD=$(mktemp -d)
           gcc -std=c99 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
             -I osfs/xl_bridge -I osfs/vm osfs/vm/xvm_kernels.c osfs/vm/xvm.c tests/test_xvm_v6_cert.c -o "$TD/test_xvm_v6_cert_san" -lm
           (cd "$TD" && "$TD/test_xvm_v6_cert_san")
+          gcc -std=c99 -O3 -Wall -Wextra -Werror -DXVM_TEST_WRAP_ALLOC -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc \
+            -I osfs/vm tests/test_xvm_v6_hardening.c -o "$TD/test_xvm_v6_hardening" -lm
+          (cd "$TD" && "$TD/test_xvm_v6_hardening")
+          gcc -std=c99 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -I osfs/vm tests/test_xvm_v6_hardening.c -o "$TD/test_xvm_v6_hardening_san" -lm
+          (cd "$TD" && "$TD/test_xvm_v6_hardening_san")
           rm -rf "$TD"
 
   linux-arm64:
@@ -50,12 +56,18 @@ jobs:
         run: bash tests/osfs_xl_test.sh
       - name: XVM over 2 MiB lazy window + v6/CERT (aarch64)
         run: bash tests/osfs_vm_test.sh
-      - name: XVM v6 + XVM-CERT ASan/UBSan (aarch64)
+      - name: XVM v6 + XVM-CERT ASan/UBSan + hardening zero-alloc (aarch64)
         run: |
           TD=$(mktemp -d)
           gcc -std=c99 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
             -I osfs/xl_bridge -I osfs/vm osfs/vm/xvm_kernels.c osfs/vm/xvm.c tests/test_xvm_v6_cert.c -o "$TD/test_xvm_v6_cert_san" -lm
           (cd "$TD" && "$TD/test_xvm_v6_cert_san")
+          gcc -std=c99 -O3 -Wall -Wextra -Werror -DXVM_TEST_WRAP_ALLOC -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc \
+            -I osfs/vm tests/test_xvm_v6_hardening.c -o "$TD/test_xvm_v6_hardening" -lm
+          (cd "$TD" && "$TD/test_xvm_v6_hardening")
+          gcc -std=c99 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -I osfs/vm tests/test_xvm_v6_hardening.c -o "$TD/test_xvm_v6_hardening_san" -lm
+          (cd "$TD" && "$TD/test_xvm_v6_hardening_san")
           rm -rf "$TD"
 
   windows:
@@ -73,10 +85,12 @@ jobs:
           update: false
           msystem: UCRT64
           install: mingw-w64-ucrt-x86_64-gcc
-      - name: Build & test Windows lazy page store + IAT hooks + XL-in-XENO-OS + XVM v6/CERT
+      - name: Build & test Windows lazy page store + IAT hooks + XL-in-XENO-OS + XVM v6/CERT + hardening
         run: |
           gcc -O2 -mavx2 -mbmi2 -mfma -Icore osfs/win/test_xeno_lazy.c osfs/win/xeno_lazy.c -o /tmp/xeno_lazy_test.exe -lm
           (cd /tmp && ./xeno_lazy_test.exe)
           gcc -std=c99 -O2 -mavx2 -mfma -Wall -Wextra -Werror -I osfs/xl_bridge -I osfs/vm osfs/vm/xvm_kernels.c osfs/vm/xvm.c tests/test_xvm_v6_cert.c -o /tmp/test_xvm_v6_cert.exe -lm
           (cd /tmp && ./test_xvm_v6_cert.exe)
+          gcc -std=c99 -O2 -Wall -Wextra -Werror -I osfs/vm tests/test_xvm_v6_hardening.c -o /tmp/test_xvm_v6_hardening.exe -lm
+          (cd /tmp && ./test_xvm_v6_hardening.exe)
           MINGW="$(cygpath -w "$(command -v gcc)")" powershell.exe -NoProfile -ExecutionPolicy Bypass -File osfs/win/test_xenofs.ps1
