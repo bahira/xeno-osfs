@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xeno-osfs"
+version = "0.2.0"
+description = "Transparent lazy compressed VFS (XVM v3), bytecode tensor VM (XVM v4), and certified zero-unpack runtime (XVM v6 + XVM-CERT)."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+xeno-osfs = "xeno_osfs.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["xeno_osfs*"]
