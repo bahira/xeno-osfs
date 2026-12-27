@@ -522,8 +522,8 @@ footer a { color: var(--text-muted); }
     </div>
     <div class="card">
       <h3><code>zero_copy = 0</code> CUDA Suite</h3>
-      <p><code>cuda/xvm_v6_dgx_spark.cu</code> replaces all <code>cudaMallocManaged</code> with bounded <code>cudaMalloc</code>/<code>cudaMemcpy</code> and adds 0-SMEM <code>Q4-SPEAR</code> v2 + <code>Q2-H8</code> warp-FWHT kernels (<code>unverified_no_gpu</code> pending GB10 rerun).</p>
-      <span class="pill info">nvcc sm_75/80/90 CI</span>
+      <p><code>cuda/xvm_v6_dgx_spark.cu</code> certified on GB10 <code>sm_121</code> (PR #9, <code>bab76ee</code>, <code>XVM-V6-DGX-SPARK: ALL CHECKS PASS</code>): <code>4096&sup2;</code> <code>XBT1 555.1</code> / <code>Q4-SPEAR 524.2</code> / <code>Q2-H8 510.1</code> eff-GB/s, <code>8192&sup2;</code> <code>Q2-H8 580.2</code> / <code>Q4-SPEAR 546.8</code> eff-GB/s, <code>B9 0.00e+00</code>, <code>B4 3/3</code> healed, <code>B6 EXACT</code>.</p>
+      <span class="pill ok">GB10 sm_121 Certified</span>
     </div>
   </div>
 </section>
