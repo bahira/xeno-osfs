@@ -838,22 +838,24 @@ __global__ void k_q4_spear_gemv(float *__restrict__ out,
 
     int bpr = cols >> 6;
     float acc = 0.0f;
-    for (int b = lane; b < bpr; b += 32) {
-        size_t bi = (size_t)row * (size_t)bpr + (size_t)b;
-        float sc = bf16_to_f32(scales[bi]);
-        if (sc == 0.0f) continue;
-        const uint4 *nb4 = reinterpret_cast<const uint4 *>(nib + bi * 32u);
-        const float4 *xb4 = reinterpret_cast<const float4 *>(x + (size_t)b * 64u);
+    for (int b0 = 0; b0 < bpr; b0 += 32) {
+        int b = b0 + lane;
+        bool active = (b < bpr);
+        size_t bi = active ? ((size_t)row * (size_t)bpr + (size_t)b) : 0u;
+        float sc = active ? bf16_to_f32(scales[bi]) : 0.0f;
+        active = active && (sc != 0.0f);
+        const uint4 *nb4 = active ? reinterpret_cast<const uint4 *>(nib + bi * 32u) : nullptr;
+        const float4 *xb4 = active ? reinterpret_cast<const float4 *>(x + (size_t)b * 64u) : nullptr;
         float bacc = 0.0f;
         #pragma unroll
         for (int half = 0; half < 2; ++half) {
-            uint4 pk = nb4[half];
+            uint4 pk = active ? nb4[half] : make_uint4(0u, 0u, 0u, 0u);
             uint32_t words[4] = {pk.x, pk.y, pk.z, pk.w};
             #pragma unroll
             for (int wi = 0; wi < 4; ++wi) {
                 uint32_t w = words[wi];
-                float4 xv0 = xb4[half * 8 + wi * 2 + 0];
-                float4 xv1 = xb4[half * 8 + wi * 2 + 1];
+                float4 xv0 = active ? xb4[half * 8 + wi * 2 + 0] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                float4 xv1 = active ? xb4[half * 8 + wi * 2 + 1] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 bacc = fmaf(__shfl_sync(0xFFFFFFFFu, lut_val, (int)(w & 0xFu)), xv0.x, bacc);
                 bacc = fmaf(__shfl_sync(0xFFFFFFFFu, lut_val, (int)((w >> 4) & 0xFu)), xv0.y, bacc);
                 bacc = fmaf(__shfl_sync(0xFFFFFFFFu, lut_val, (int)((w >> 8) & 0xFu)), xv0.z, bacc);
@@ -864,7 +866,7 @@ __global__ void k_q4_spear_gemv(float *__restrict__ out,
                 bacc = fmaf(__shfl_sync(0xFFFFFFFFu, lut_val, (int)((w >> 28) & 0xFu)), xv1.w, bacc);
             }
         }
-        acc = fmaf(sc, bacc, acc);
+        if (active) acc = fmaf(sc, bacc, acc);
     }
     for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
     if (lane == 0) out[row] = acc;

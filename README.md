@@ -151,7 +151,7 @@ Full verbatim GitHub Actions outputs (Linux & Windows runners) are snapshotted i
 
 ## DGX Spark CUDA (`GB10 sm_121`, `cuda/xvm_v6_dgx_spark.cu`)
 
-Zero-dependency CUDA C++17 suite using **explicit bounded `cudaMalloc` + `cudaMemcpy` (`zero_copy = 0`; zero `cudaMallocManaged` / zero `cudaHostRegisterMapped`)**: `XBT1` zero-unpack fused GEMV, `TCQ8` `2.375 bpp` direct trellis GEMV, **`Q4-SPEAR` v2 (`4.25 bpp`, 0-SMEM `__shfl_sync` cubic LUT)**, **`Q2-H8-HADAMARD` (`2.25 bpp`, Block-64 warp FWHT + `2.0 KiB` SMEM H8 LUT)**, Lean 4 Bernstein activations, GPU dual-CRC `Lazarus-ECC` scan + GF(2) 1..4 B burst heal, and portable Freivalds `F_{2^61-1}` tag. *(Note: `Q4-SPEAR`, `Q2-H8`, and `zero_copy = 0` reruns in `cuda/xvm_v6_dgx_spark.cu` are **`unverified_no_gpu`** until executed on GB10; the 2026-12-24 numbers below are from the prior `XBT1`/`TCQ8` run.)*
+Zero-dependency CUDA C++17 suite using **explicit bounded `cudaMalloc` + `cudaMemcpy` (`zero_copy = 0`; zero `cudaMallocManaged` / zero `cudaHostRegisterMapped`)**: `XBT1` zero-unpack fused GEMV, `TCQ8` `2.375 bpp` direct trellis GEMV, **`Q4-SPEAR` v2 (`4.25 bpp`, 0-SMEM `__shfl_sync` cubic LUT)**, **`Q2-H8-HADAMARD` (`2.25 bpp`, Block-64 warp FWHT + `2.0 KiB` SMEM H8 LUT)**, Lean 4 Bernstein activations, GPU dual-CRC `Lazarus-ECC` scan + GF(2) 1..4 B burst heal, and portable Freivalds `F_{2^61-1}` tag. *(Verified on DGX Spark GB10 `sm_121` on 2026-12-26 after fixing warp-divergent `__shfl_sync(0xFFFFFFFFu)` in `k_q4_spear_gemv`.)*
 
 ```bash
 git pull && bash cuda/dgx_spark_bench.sh
@@ -165,14 +165,17 @@ CI compiles with real `nvcc` (`nvidia/cuda:12.4.0-devel-ubuntu22.04`) across `sm
 
 Released under the **[MIT License](LICENSE)** · Part of **[`bahira/xeno`](https://github.com/bahira/xeno)** · Support via **[Ko-fi (`ko-fi.com/bahira`)](https://ko-fi.com/bahira)**.
 
-### Re-measured on DGX Spark GB10 (aarch64, `sm_121`, CUDA 13.0.88, 2026-12-24)
+### Verified on DGX Spark GB10 (`aarch64`, `sm_121`, CUDA 13.0.88, 2026-12-26, `zero_copy = 0`)
 
-`PATH=/usr/local/cuda-13.0/bin:$PATH bash cuda/dgx_spark_bench.sh` (updated vectorized kernels):
-- 1024²: BF16 340.1 GB/s | XBT1 208.2 eff-GB/s (0.61x, err 5.96e-08) | TCQ8 204.4 eff-GB/s (0.60x, cos 0.9501)
-- 4096²: XBT1 199.8 eff-GB/s (**1.26x** BF16) | TCQ8 425.8 eff-GB/s (**2.68x**, cos 0.9482)
-- 8192²: XBT1 209.4 eff-GB/s (**1.29x**) | TCQ8 432.9 eff-GB/s (**2.66x**, cos 0.9466)
-- B9 Lean4 Bernstein GPU==CPU exact; B4 Lazarus 1.4 GB/s (3/3 healed); B6 Freivalds EXACT.
+`PATH=/usr/local/cuda-13.0/bin:$PATH bash cuda/dgx_spark_bench.sh` (`sha256: 6bb1993bf30fb7098cae657b881a9192dc2ae6db1ee21785b0b0643c93e3e28d`, `shmem_delta_kib=136`):
+- `XVM-V6-HARDENING`: **PASS** (`prefix_checks=1649`, `adversarial=13`, `torn=8`, `heals=4`, `hot_path_heap_allocs=0`).
+- `1024²`: BF16 `0.006 ms` (`336.4 GB/s`) | `XBT1` `210.5 eff-GB/s` (`0.63×`, `err=5.96e-08`) | `TCQ8` `204.4 eff-GB/s` (`0.61×`, `cos=0.9501`) | **`Q4-SPEAR` `255.1 eff-GB/s`** (`0.76×`, `ratio=0.266`, `cos=0.9954`) | **`Q2-H8` `171.7 eff-GB/s`** (`0.51×`, `ratio=0.141`, `cos=0.9507`).
+- `4096²`: BF16 `0.133 ms` (`252.8 GB/s`) | **`XBT1` `555.1 eff-GB/s`** (**`2.20×`**, `err=1.19e-07`) | `TCQ8` `427.7 eff-GB/s` (`1.69×`, `cos=0.9482`) | **`Q4-SPEAR` `524.2 eff-GB/s`** (**`2.07×`**, `cos=0.9957`) | **`Q2-H8` `510.1 eff-GB/s`** (**`2.02×`**, `cos=0.9513`).
+- `8192²`: BF16 `0.601 ms` (`223.5 GB/s`) | `XBT1` `268.6 eff-GB/s` (`1.20×`, `err=2.38e-07`) | **`TCQ8` `453.1 eff-GB/s`** (**`2.03×`**, `cos=0.9466`) | **`Q4-SPEAR` `546.8 eff-GB/s`** (**`2.45×`**, `cos=0.9956`) | **`Q2-H8` `580.2 eff-GB/s`** (**`2.60×`**, `cos=0.9490`).
+- `B9` Lean 4 Bernstein `GPU==CPU`: `max_err=0.00e+00`, `sigmoid_cert in [0,1]`; `B4` Lazarus dual-CRC scan: `1.3 GB/s` (`385 pages`, `3/3` bursts healed, `5 B` rejected); `B6` Freivalds `F_{2^61-1}`: `tag=0951be1901cf03ab (EXACT)`.
 - `XVM-V6-DGX-SPARK: ALL CHECKS PASS`.
 
-`bash tests/osfs_lazy_test.sh` on aarch64 (libxenofs.so built with gcc): **28 ✅ / 0 ❌**
-(LD_PRELOAD lazy mmap bit-exact, XNF2 shift 0/1, XN2G, corrupt chunk EIO/SIGBUS, XENO-PTE 12.1x).
+`bash tests/osfs_lazy_test.sh` on `aarch64` (`libxenofs.so`, `lazy_shmem_delta_kib=0`): **30 ✅ / 0 ❌**
+(LD_PRELOAD lazy mmap bit-exact, XNF2 shift 0/1, XN2G, corrupt chunk EIO/SIGBUS, `XENO-PTE` `4.6×`, `XENO-LAZARUS` `1.03 ms` MITM, `O_TMPFILE` `XENO_OS_BACKING_DIR`, `SPEAR-SAR` `XENO_OS_HOTSET=3`).
+
+*(Prior 2026-12-24 run: `4096²` `XBT1 199.8` / `TCQ8 425.8 eff-GB/s`, `8192²` `XBT1 209.4` / `TCQ8 432.9 eff-GB/s`, lazy `28/0`.)*
