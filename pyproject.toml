@@ -14,5 +14,8 @@ dependencies = []
 [project.scripts]
 xeno-osfs = "xeno_osfs.cli:main"
 
+[tool.setuptools]
+include-package-data = true
+
 [tool.setuptools.packages.find]
 include = ["xeno_osfs*"]

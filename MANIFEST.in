@@ -1,0 +1,6 @@
+include LICENSE README.md
+include docs/XVM_TAXONOMY.md
+recursive-include core *.h *.c
+recursive-include osfs *.c *.h *.S *.asm *.xl *.json *.md *.sh *.ps1
+include tests/osfs_lazy_test.sh tests/xenofs_genpack.c tests/sha256mini.h tests/test_xeno_pte_adapter.c tests/test_xeno_crc32c_heal.c tests/test_xvm_v6_cert.c
+global-exclude *.so *.dll *.dylib *.exe *.o *.obj __pycache__ *.py[co]

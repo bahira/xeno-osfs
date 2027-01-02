@@ -13,6 +13,13 @@ import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+DATA_ROOT = Path(__file__).resolve().parent / "_data"
+
+
+def _asset_root() -> Path:
+    if (DATA_ROOT / "osfs" / "vm" / "xvm.c").is_file():
+        return DATA_ROOT
+    return REPO_ROOT
 
 
 def _gcc() -> str:
@@ -32,32 +39,35 @@ def _arch_flags() -> list[str]:
 
 
 def cmd_info(_: argparse.Namespace) -> int:
+    root = _asset_root()
     info = {
         "package": "xeno-osfs",
         "version": "0.2.0",
         "arch": platform.machine(),
         "xvm_versions": ["v3 (LD_PRELOAD/Win32 IAT)", "v4 (bytecode tensor VM)", "v6 + XVM-CERT (XBT1/TCQ8/Q4-SPEAR/Q2-H8 zero-unpack)"],
-        "repo_root": str(REPO_ROOT),
-        "taxonomy_doc": str(REPO_ROOT / "docs" / "XVM_TAXONOMY.md"),
+        "repo_root": str(root),
+        "bundled": root == DATA_ROOT,
+        "taxonomy_doc": str(root / "docs" / "XVM_TAXONOMY.md"),
     }
     print(json.dumps(info, indent=2))
     return 0
 
 
 def cmd_build_v6(args: argparse.Namespace) -> int:
+    root = _asset_root()
     out_dir = Path(args.out_dir).resolve()
-    repo_res = REPO_ROOT.resolve()
-    if out_dir == repo_res or repo_res in out_dir.parents:
-        raise ValueError(f"Output directory must be outside repository: {out_dir}")
+    root_res = root.resolve()
+    if out_dir == root_res or root_res in out_dir.parents:
+        raise ValueError(f"Output directory must be outside package/repository root: {out_dir}")
     out_dir.mkdir(parents=True, exist_ok=True)
     exe = out_dir / "xvm"
     cmd = [
         _gcc(), "-std=c99", "-O3", *_arch_flags(), "-Wall", "-Wextra", "-Werror",
-        "-I", str(REPO_ROOT / "osfs" / "xl_bridge"),
-        "-I", str(REPO_ROOT / "osfs" / "vm"),
-        str(REPO_ROOT / "osfs" / "vm" / "xvm_kernels.c"),
-        str(REPO_ROOT / "osfs" / "vm" / "xvm.c"),
-        str(REPO_ROOT / "osfs" / "vm" / "xvm_cli.c"),
+        "-I", str(root / "osfs" / "xl_bridge"),
+        "-I", str(root / "osfs" / "vm"),
+        str(root / "osfs" / "vm" / "xvm_kernels.c"),
+        str(root / "osfs" / "vm" / "xvm.c"),
+        str(root / "osfs" / "vm" / "xvm_cli.c"),
         "-o", str(exe), "-lm",
     ]
     subprocess.run(cmd, check=True)
@@ -66,28 +76,36 @@ def cmd_build_v6(args: argparse.Namespace) -> int:
 
 
 def cmd_test_v6(args: argparse.Namespace) -> int:
+    root = _asset_root()
     with tempfile.TemporaryDirectory(prefix="xeno_osfs_v6_") as td:
         exe = Path(td) / "test_xvm_v6_cert"
         san_flags = ["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if args.sanitize else ["-O3"]
         simd_flags = [] if args.sanitize else _arch_flags()
         cmd = [
             _gcc(), "-std=c99", *san_flags, *simd_flags, "-Wall", "-Wextra", "-Werror",
-            "-I", str(REPO_ROOT / "osfs" / "xl_bridge"),
-            "-I", str(REPO_ROOT / "osfs" / "vm"),
-            str(REPO_ROOT / "osfs" / "vm" / "xvm_kernels.c"),
-            str(REPO_ROOT / "osfs" / "vm" / "xvm.c"),
-            str(REPO_ROOT / "tests" / "test_xvm_v6_cert.c"),
+            "-I", str(root / "osfs" / "xl_bridge"),
+            "-I", str(root / "osfs" / "vm"),
+            str(root / "osfs" / "vm" / "xvm_kernels.c"),
+            str(root / "osfs" / "vm" / "xvm.c"),
+            str(root / "tests" / "test_xvm_v6_cert.c"),
             "-o", str(exe), "-lm",
         ]
         subprocess.run(cmd, check=True)
-        subprocess.run([str(exe)], check=True)
+        subprocess.run([str(exe)], cwd=td, check=True)
     return 0
 
 
 def cmd_verify_lazy(_: argparse.Namespace) -> int:
-    script = REPO_ROOT / "tests" / "osfs_lazy_test.sh"
+    root = _asset_root()
     env = dict(os.environ)
-    subprocess.run(["bash", str(script)], cwd=REPO_ROOT, env=env, check=True)
+    if root == DATA_ROOT:
+        with tempfile.TemporaryDirectory(prefix="xeno_osfs_lazy_") as td:
+            work = Path(td) / "src"
+            shutil.copytree(root, work)
+            subprocess.run(["bash", str(work / "tests" / "osfs_lazy_test.sh")], cwd=work, env=env, check=True)
+    else:
+        script = root / "tests" / "osfs_lazy_test.sh"
+        subprocess.run(["bash", str(script)], cwd=root, env=env, check=True)
     return 0
 
 
